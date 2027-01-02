@@ -4,12 +4,47 @@ namespace marrow.ribod
 // conversation ids across all sessions, so keep the mapping through reconnects.
 priv fn web_chat_init(db: marrow.cyto_sqlite.Db) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
     db.exec("CREATE TABLE IF NOT EXISTS web_conversations(session TEXT PRIMARY KEY, cid INTEGER UNIQUE NOT NULL);
+        CREATE TABLE IF NOT EXISTS web_subagent_cids(session TEXT NOT NULL, conversation TEXT NOT NULL, cid INTEGER UNIQUE NOT NULL, PRIMARY KEY(session, conversation)) STRICT;
+        CREATE TABLE IF NOT EXISTS web_conv_compaction(session TEXT NOT NULL, conversation TEXT NOT NULL, compaction_json TEXT NOT NULL, PRIMARY KEY(session, conversation)) STRICT;
         CREATE TABLE IF NOT EXISTS web_thing_views(thing TEXT PRIMARY KEY, view_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS web_reviews(session TEXT PRIMARY KEY, comments TEXT NOT NULL, next INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS web_review_sends(request TEXT PRIMARY KEY, result TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS web_tour(person TEXT PRIMARY KEY, workspace TEXT, step TEXT NOT NULL, finished INTEGER NOT NULL);
         CREATE TEMP TABLE IF NOT EXISTS web_start AS SELECT unixepoch('subsec') AS started;
         CREATE TEMP TABLE IF NOT EXISTS web_turn(session TEXT PRIMARY KEY, run TEXT NOT NULL, docs TEXT NOT NULL);")?
+}
+
+priv fn web_conv_id_num(conv_key: str) -> u64 {
+    (try std.num.parse_u64(conv_key)).ok() ?? 1u64
+}
+
+priv fn web_lookup_conv_cid(db: marrow.cyto_sqlite.Db, session: str, conv_key: str = "1") -> Option<u64>
+    needs { marrow.cyto_sqlite.SqlSys } {
+    if conv_key == "1" || conv_key.is_empty() {
+        let raw = web_lookup(db, "SELECT CAST(cid AS TEXT) FROM web_conversations WHERE session=?1", session) ?? return .None
+        return (try std.num.parse_u64(raw)).ok()
+    }
+    if subagents_lookup_durable(db, conv_key) is .Some((cid, _)) { return .Some(cid) }
+    let .Ok(st) = try db.prepare("SELECT cid FROM web_subagent_cids WHERE session=?1 AND conversation=?2 LIMIT 1") else { return .None }
+    defer st.finalize()
+    if (try st.bind_text(1, session)).is_err() || (try st.bind_text(2, conv_key)).is_err() { return .None }
+    if (try st.step()) == .Ok(.Row) { return .Some(st.col_i64(0).to_u64()) }
+    .None
+}
+
+priv fn web_ensure_conv_cid(db: marrow.cyto_sqlite.Db, path: str, session: str, conv_key: str, now: i64) -> Option<u64>
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+    if conv_key == "1" || conv_key.is_empty() { return web_cid(db, path, session, now) }
+    if web_lookup_conv_cid(db, session, conv_key) is .Some(existing) { return .Some(existing) }
+    let allocated: Option<u64> = try {
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", now) } {
+            allocate_durable_id("conversation")?
+        }
+    }
+    let .Some(cid) = allocated else { return .None }
+    let _ = web_sql(db, "INSERT OR IGNORE INTO web_subagent_cids(session,conversation,cid) VALUES(?1,?2,?3)", [session.clone(), conv_key.clone(), "$cid"])
+    let _ = try subagents_record_durable(db, conv_key, cid, 0u64)
+    .Some(cid)
 }
 
 priv fn web_turn(db: marrow.cyto_sqlite.Db, id: str, run: str, docs: str) -> ()
@@ -23,7 +58,7 @@ priv fn web_turn(db: marrow.cyto_sqlite.Db, id: str, run: str, docs: str) -> ()
     let _ = st.step()?
 }
 
-priv fn web_entry(e: marrow.cyto_core.EntryRecord, references: bool = true) -> str {
+priv fn web_entry(e: marrow.cyto_core.EntryRecord, references: bool = true, conv_id_num: u64 = 1u64) -> str {
     let payload = if e.kind == "steer" { json_opt_str_field(e.payload_json, "data_json") ?? e.payload_json.clone() } else { e.payload_json.clone() }
     let target = "\"kind\":\"entry\",\"entry\":${e.id.raw},\"message\":0"
     let reset = e.kind == "pi.reset" || (e.kind == "reset" && json_opt_str_field(payload, "handoff").is_some())
@@ -39,7 +74,7 @@ priv fn web_entry(e: marrow.cyto_core.EntryRecord, references: bool = true) -> s
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_u64("id", e.id.raw)
-        w.field_u64("conversationId", 1u64)
+        w.field_u64("conversationId", conv_id_num)
         w.field_str("kind", kind)
         if is_drawn {
             write_raw_json_field(mut w, "data", custom_data ?? "{}")
@@ -109,7 +144,7 @@ priv fn web_entry(e: marrow.cyto_core.EntryRecord, references: bool = true) -> s
     w.finish()
 }
 
-priv fn web_entries(db: marrow.cyto_sqlite.Db, id: str, query: str) -> (str, Option<u64>) needs { marrow.cyto_sqlite.SqlSys } {
+priv fn web_entries(db: marrow.cyto_sqlite.Db, id: str, query: str, conv_key: str = "1") -> (str, Option<u64>) needs { marrow.cyto_sqlite.SqlSys } {
     let limit = json_opt_u64_field(query, "limit") ?? 100u64
     if limit > 500u64 { limit = 500u64 }
     let lo = json_opt_u64_field(query, "minEntry") ?? 0u64
@@ -117,16 +152,18 @@ priv fn web_entries(db: marrow.cyto_sqlite.Db, id: str, query: str) -> (str, Opt
     let hi = json_opt_u64_field(query, "maxEntry") ?? anchor ?? 9007199254740991u64
     let asc = json_opt_str_field(query, "order") == .Some("ascending")
     let order = if asc { "ASC" } else { "DESC" }
-    let .Ok(st) = try db.prepare("SELECT record FROM entries WHERE conversation_id=(SELECT cid FROM web_conversations WHERE session=?1) AND id BETWEEN $lo AND $hi ORDER BY id $order LIMIT ${limit + 1u64}") else { return ("[]", .None) }
+    let cid = web_lookup_conv_cid(db, id, conv_key) ?? return ("[]", .None)
+    let conv_num = web_conv_id_num(conv_key)
+    let .Ok(st) = try db.prepare("SELECT record FROM entries WHERE conversation_id=?1 AND id BETWEEN $lo AND $hi ORDER BY id $order LIMIT ${limit + 1u64}") else { return ("[]", .None) }
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
-    if (try st.bind_text(1, id)).is_err() { return ("[]", .None) }
+    if (try st.bind_i64(1, cid.to_i64())).is_err() { return ("[]", .None) }
     let rows: Vec<str> = []
     let before: Option<u64> = .None
     while (try st.step()) is .Ok(.Row) {
         let .Ok(raw) = try st.col_text(0) else { break }
         let .Ok(e) = try std.json.decode<marrow.cyto_core.EntryRecord>(raw) else { break }
         if rows.len() == limit { before = .Some(e.id.raw); break }
-        rows.push(web_entry(e))
+        rows.push(web_entry(e, true, conv_num))
     }
     let body = "["
     for i in 0..rows.len() {
@@ -155,12 +192,23 @@ priv fn web_chat_documents(move docs: str) -> str {
     ms_obj_set_raw(all, "pi.assistant", sanitized)
 }
 
-priv fn web_conversation_docs(db: marrow.cyto_sqlite.Db, id: str) -> str needs { marrow.cyto_sqlite.SqlSys } {
+priv fn web_conversation_docs(db: marrow.cyto_sqlite.Db, id: str, conv_key: str = "1") -> str needs { marrow.cyto_sqlite.SqlSys } {
     // A worker can commit before the daemon drains its events. Only replace
     // the message of the same checkpointed request, never run/tool state or
     // another document. A missing generation cannot match a late frame.
     // Attachment expansions belong to the entry model. The duplicate pi.user
     // document has no entry id with which to address a second image.
+    let cid = web_lookup_conv_cid(db, id, conv_key) ?? return "{}"
+    if conv_key != "1" {
+        let .Ok(st) = try db.prepare("WITH current_docs AS (
+            SELECT kind,json_extract(record,'$$.value_json') AS doc FROM documents
+            WHERE scope_kind='conversation' AND owner_id=?1
+            AND retired_at IS NULL AND kind IN ('pi.user','pi.assistant','pi.live','pi.inbox'))
+            SELECT json_remove(json_group_object(kind,json(doc)), '$$.\"pi.user\".content') FROM current_docs") else { return "{}" }
+        defer st.finalize()
+        if (try st.bind_i64(1, cid.to_i64())).is_err() || (try st.step()) != .Ok(.Row) { return "{}" }
+        return (try st.col_text(0)).ok() ?? "{}"
+    }
     web_lookup(db, "WITH current_docs AS (
         SELECT kind,json_extract(record,'$$.value_json') AS doc FROM documents
         WHERE scope_kind='conversation' AND owner_id=(SELECT cid FROM web_conversations WHERE session=?1)
@@ -175,20 +223,21 @@ priv fn web_conversation_docs(db: marrow.cyto_sqlite.Db, id: str) -> str needs {
           ELSE doc END)), '$$.\"pi.user\".content') FROM current_docs LEFT JOIN overlay ON kind='pi.live'", id) ?? "{}"
 }
 
-priv fn web_view(db: marrow.cyto_sqlite.Db, id: str) -> str needs { marrow.cyto_sqlite.SqlSys } {
+priv fn web_view(db: marrow.cyto_sqlite.Db, id: str, conv_key: str = "1") -> str needs { marrow.cyto_sqlite.SqlSys } {
     // Keep the live document and transcript on one WAL snapshot if the worker
     // commits the assistant between the two reads.
     let snapshot = (try db.begin_savepoint()).ok()
     defer { if snapshot is .Some(name) { let _ = try db.exec("RELEASE $name") } }
-    let docs = web_conversation_docs(db, id)
+    let docs = web_conversation_docs(db, id, conv_key)
     let inbox = roam_raw(docs, "pi.inbox")
-    let queued = web_inbox(db, id, inbox ?? "{}", true)
+    let queued = web_inbox(db, id, inbox ?? "{}", true, conv_key)
     if (!queued.is_empty() || inbox.is_some()) && (try std.json.Value.parse(docs)) is .Ok(all) {
         docs = ms_obj_set_raw(all, "pi.inbox", "{\"items\":[${std.text.join(queued, ",")}]}")
     }
-    let (entries, older) = web_entries(db, id, "")
+    let (entries, older) = web_entries(db, id, "", conv_key)
     let before = if older is .Some(n) { ",\"before\":$n" } else { "" }
-    "{\"conversation\":{\"id\":1},\"docs\":${web_chat_documents(move docs)},\"entries\":$entries$before}"
+    let conv_num = web_conv_id_num(conv_key)
+    "{\"conversation\":{\"id\":$conv_num},\"docs\":${web_chat_documents(move docs)},\"entries\":$entries$before}"
 }
 
 priv fn web_cid(db: marrow.cyto_sqlite.Db, path: str, id: str, now: i64) -> Option<u64>
@@ -349,21 +398,120 @@ priv fn web_dispatch(vcs: marrow.ribo_client.VcsService, binding: ChordHoldBindi
     }
     if contract == "pi.things.my-marks" { return web_mark(store.db, principal, params, call, method, body) }
     if contract == "pi.vcs.review" { return web_vcs(vcs, call, method, body, now) }
-    if contract == "pi.sessions.agent" && method == 2u64 {
-        let raw = roam_raw(body, "location") ?? return web_failure(call, "Missing location")
-        let .Ok(location) = try std.json.decode<Option<marrow.mito_threads.SessionLocation>>(raw)
-            else { return web_failure(call, "Invalid location") }
-        if location is .Some(loc) && !loc.folder.starts_with("/") { return web_failure(call, "Expected an absolute folder") }
+    if contract == "pi.sessions.control" {
+        let conv_key = json_opt_str_field(body, "conversation") ?? "1"
+        if method == 0u64 {
+            let (status, last_text) = (try subagents_read_answer(store.db, conv_key)).ok() ?? ("idle", .None)
+            let state = if status == "running" { "working" } else { "idle" }
+            let answers = if last_text is .Some(txt) && !txt.is_empty() {
+                "[{\"text\":${std.json.encode(txt)},\"at\":$now,\"author\":{\"kind\":\"agent\",\"session\":${std.json.encode(id)}}}]"
+            } else { "[]" }
+            return web_result(call, "{\"state\":\"$state\",\"answers\":$answers}")
+        }
+        if method == 1u64 {
+            let text = json_opt_str_field(body, "text") ?? return web_failure(call, "Missing text")
+            let key = json_opt_str_field(body, "requestId") ?? (try mint_uuid_v4()).ok() ?? return web_failure(call, "Missing requestId")
+            let mode: marrow.mito_threads.WhenBusy = match json_opt_str_field(body, "whenBusy") ?? "followUp" {
+                "steer" => .Steer
+                _ => .FollowUp
+            }
+            let .Ok(s) = try marrow.mito_threads.SessionStore.open(path) else { return web_failure(call, "Store unavailable") }
+            defer s.close()
+            let author = marrow.mito_threads.InputAuthor.Person { person: principal.clone(), name: principal.clone() }
+            if (try s.control_send(id, .Server, .Some(conv_key), text, author, .Some("web.input"), "{}", "ctrl:$key", mode, now)) is .Err(e) {
+                return web_failure(call, "$e")
+            }
+            return web_result(call, "null")
+        }
+        if method == 2u64 {
+            let stopped = false
+            if web_lookup_conv_cid(store.db, id, conv_key) is .Some(cid) {
+                out.abort_conversation_id = .Some(cid)
+                stopped = true
+            }
+            return web_result(call, "{\"stopped\":$stopped}")
+        }
+        return .Error { call_id: call, error_json: roam_error("unsupported_method", "Unknown sessions.control method $method") }
+    }
+    if contract == "pi.sessions.agent" {
+        // Granted methods sorted for roam_grants("pi.sessions.agent") = [1,2,3,4,5,6,7,8,9,12]:
+        // 0:archiveAgent, 1:moveLocation, 2:setCompaction, 3:setMain, 4:setModel
         let .Ok(s) = try marrow.mito_threads.SessionStore.open(path) else { return web_failure(call, "Store unavailable") }
         defer marrow.mito_threads.SessionStore.close(move s)
-        let conversation = json_opt_str_field(body, "conversation")
-        let caller = marrow.mito_threads.SessionPrincipal.Person { person_id: principal.clone(), name: principal.clone() }
-        match try s.move_agent_location(id, conversation, location, caller, true) {
-            .Ok(placed) => return web_result(call, std.json.encode(placed))
-            .Err(e) => return web_failure(call, "$e")
+        let .Ok(.Some(agent_state)) = try s.get_agent_by_session(id) else { return web_failure(call, "Session agent unavailable") }
+        if method == 0u64 {
+            let conv = json_opt_str_field(body, "conversation") ?? return web_failure(call, "Missing conversation")
+            let archived = ht_json_bool(body, "archived") ?? return web_failure(call, "Missing archived flag")
+            if conv == agent_state.main_key { return web_failure(call, "Cannot archive the main conversation") }
+            if !web_conversation_exists(store.db, s, id, agent_state.agent_thing_id, agent_state.main_key, conv) {
+                return web_failure(call, "Unknown conversation")
+            }
+            if (try subagents_set_archived(store.db, conv, archived)).is_err() {
+                return web_failure(call, "Could not update archive state")
+            }
+            let _ = web_sql(store.db, "UPDATE rs_conversations SET archived=?3 WHERE session_id=?1 AND conversation_key=?2", [id.clone(), conv, if archived { "1" } else { "0" }])
+            return web_result(call, "null")
         }
+        if method == 1u64 {
+            let raw = roam_raw(body, "location") ?? return web_failure(call, "Missing location")
+            let .Ok(location) = try std.json.decode<Option<marrow.mito_threads.SessionLocation>>(raw)
+                else { return web_failure(call, "Invalid location") }
+            if location is .Some(loc) && !loc.folder.starts_with("/") { return web_failure(call, "Expected an absolute folder") }
+            let conversation = json_opt_str_field(body, "conversation")
+            let caller = marrow.mito_threads.SessionPrincipal.Person { person_id: principal.clone(), name: principal.clone() }
+            match try s.move_agent_location(id, conversation, location, caller, true) {
+                .Ok(placed) => return web_result(call, std.json.encode(placed))
+                .Err(e) => return web_failure(call, "$e")
+            }
+        }
+        if method == 2u64 {
+            let conv = json_opt_str_field(body, "conversation") ?? return web_failure(call, "Missing conversation")
+            let comp = roam_raw(body, "compaction") ?? return web_failure(call, "Missing compaction")
+            if !web_conversation_exists(store.db, s, id, agent_state.agent_thing_id, agent_state.main_key, conv) {
+                return web_failure(call, "Unknown conversation")
+            }
+            if !web_sql(store.db, "INSERT OR REPLACE INTO web_conv_compaction(session,conversation,compaction_json) VALUES(?1,?2,?3)", [id.clone(), conv, comp]) {
+                return web_failure(call, "Could not save compaction setting")
+            }
+            return web_result(call, "null")
+        }
+        if method == 3u64 {
+            let conv = json_opt_str_field(body, "conversation") ?? return web_failure(call, "Missing conversation")
+            if !web_conversation_exists(store.db, s, id, agent_state.agent_thing_id, agent_state.main_key, conv) {
+                return web_failure(call, "Unknown conversation")
+            }
+            if !web_sql(store.db, "UPDATE rs_agents SET main_key=?2 WHERE session_id=?1", [id.clone(), conv]) {
+                return web_failure(call, "Could not set main conversation")
+            }
+            return web_result(call, "null")
+        }
+        if method == 4u64 {
+            let .Ok(fields) = try web_fields(body) else { return web_failure(call, "Invalid settings") }
+            if !fields.has_model { return web_failure(call, "Invalid model target") }
+            if fields.model is .Some(m) {
+                let level = web_model_level(cfg, std.json.encode(m)) ?? return web_failure(call, "Model unavailable")
+                let chosen = m.clone()
+                chosen.thinking = level
+                if (try s.register_provider_model(m.provider, m.model)).is_err() { return web_failure(call, "Model unavailable") }
+                fields.model = .Some(chosen)
+            }
+            let target_conv = json_opt_str_field(body, "conversation") ?? agent_state.main_key.clone()
+            if !web_conversation_exists(store.db, s, id, agent_state.agent_thing_id, agent_state.main_key, target_conv) {
+                return web_failure(call, "Invalid model target")
+            }
+            if target_conv == agent_state.main_key {
+                if (try s.set_agent_model(id, .Some(target_conv), fields.model, .Server)) is .Err(e) { return web_failure(call, "$e") }
+            } else if fields.model is .Some(chosen) {
+                let spec = SubagentModelSpec { provider: chosen.provider, model: chosen.model }
+                if (try subagents_configure_model(store.db, target_conv, .Some(spec.clone()), spec)).is_err() {
+                    return web_failure(call, "Could not update subagent model")
+                }
+            }
+            return web_result(call, "null")
+        }
+        return .Error { call_id: call, error_json: roam_error("unsupported_method", "Unknown pi.sessions.agent method $method") }
     }
-    if (contract == "pi.sessions.defaults" || contract == "pi.sessions.agent") && method == 0u64 {
+    if contract == "pi.sessions.defaults" && method == 0u64 {
         let .Ok(s) = try marrow.mito_threads.SessionStore.open(path) else { return web_failure(call, "Store unavailable") }
         defer marrow.mito_threads.SessionStore.close(move s)
         let .Ok(fields) = try web_fields(body) else { return web_failure(call, "Invalid settings") }
@@ -374,25 +522,21 @@ priv fn web_dispatch(vcs: marrow.ribo_client.VcsService, binding: ChordHoldBindi
             if (try s.register_provider_model(m.provider, m.model)).is_err() { return web_failure(call, "Model unavailable") }
             fields.model = .Some(chosen)
         }
-        if contract == "pi.sessions.defaults" {
-            let thing = json_opt_str_field(params, "thing") ?? ""
-            match try s.set_defaults_fields(thing, fields) {
-                .Ok(d) => return web_result(call, web_defaults_json(d))
-                .Err(e) => return web_failure(call, "$e")
-            }
+        let thing = json_opt_str_field(params, "thing") ?? ""
+        match try s.set_defaults_fields(thing, fields) {
+            .Ok(d) => return web_result(call, web_defaults_json(d))
+            .Err(e) => return web_failure(call, "$e")
         }
-        if !fields.has_model || (json_opt_str_field(body, "conversation") ?? "1") != "1" { return web_failure(call, "Invalid model target") }
-        if (try s.set_agent_model(id, .Some("1"), fields.model, .Server)) is .Err(e) { return web_failure(call, "$e") }
-        return web_result(call, "null")
     }
     if contract == "pi.sessions.agent-conversation" {
+        let conv_key = json_opt_str_field(params, "conversation") ?? "1"
         if method == 1u64 {
-            let (items, older) = web_entries(store.db, id, body)
+            let (items, older) = web_entries(store.db, id, body, conv_key)
             return web_result(call, "{\"items\":$items,\"more\":${older.is_some()}}")
         }
-        if method == 2 { return web_image(store.db, id, call, body) }
-        if method == 4 { return web_withdraw(store.db, path, id, principal, call, body) }
-        let cid = web_cid(store.db, path, id, now) ?? return web_failure(call, "Conversation unavailable")
+        if method == 2 { return web_image(store.db, id, call, body, conv_key) }
+        if method == 4 { return web_withdraw(store.db, path, id, principal, call, body, conv_key) }
+        let cid = web_ensure_conv_cid(store.db, path, id, conv_key, now) ?? return web_failure(call, "Conversation unavailable")
         if method == 0u64 {
             out.abort_conversation_id = .Some(cid)
             return web_result(call, "null")
@@ -401,7 +545,7 @@ priv fn web_dispatch(vcs: marrow.ribo_client.VcsService, binding: ChordHoldBindi
             let raw = roam_raw(body, "parts") ?? "[]"
             let .Ok(parts) = try std.json.decode<Vec<std.json.Value>>(raw) else { return web_failure(call, "Invalid message parts") }
             if parts.len() > 1000 { return web_failure(call, "Too many message parts") }
-            let (prompt, attachments) = match web_message_parts(store.db, id, parts.view_of()) {
+            let (prompt, attachments) = match web_message_parts(store.db, id, parts.view_of(), principal) {
                 .Ok(parsed) => parsed
                 .Err(message) => return web_failure(call, message)
             }
@@ -410,7 +554,8 @@ priv fn web_dispatch(vcs: marrow.ribo_client.VcsService, binding: ChordHoldBindi
             }
             let name = web_lookup(store.db, "SELECT name FROM roam_persons WHERE person_id=?1", principal) ?? principal.clone()
             let author = marrow.mito_threads.InputAuthor.Person { person: principal.clone(), name }
-            if web_lookup(store.db, "SELECT session FROM web_turn WHERE session=?1 AND json_extract(run,'$$.kind')='busy'", id).is_some() {
+            let is_main = conv_key == "1"
+            if is_main && web_lookup(store.db, "SELECT session FROM web_turn WHERE session=?1 AND json_extract(run,'$$.kind')='busy'", id).is_some() {
                 let mode: marrow.mito_threads.WhenBusy = match json_opt_str_field(body, "whenBusy") ?? "" {
                     "steer" => .Steer
                     "queue" | "followUp" => .FollowUp
@@ -420,7 +565,7 @@ priv fn web_dispatch(vcs: marrow.ribo_client.VcsService, binding: ChordHoldBindi
                 if key.is_empty() || key.len() > 200 { return web_failure(call, "Invalid request id") }
                 let .Ok(s) = try marrow.mito_threads.SessionStore.open(path) else { return web_failure(call, "Store unavailable") }
                 defer s.close()
-                if (try s.control_send(id, .Server, .Some("1"), prompt, author, .Some("web.input"), attachments ?? "{}",
+                if (try s.control_send(id, .Server, .Some(conv_key), prompt, author, .Some("web.input"), attachments ?? "{}",
                     "web:$key", mode, now)) is .Err(e) { return web_failure(call, "$e") }
                 return web_result(call, "null")
             }
@@ -431,7 +576,7 @@ priv fn web_dispatch(vcs: marrow.ribo_client.VcsService, binding: ChordHoldBindi
             if !(account is .Some(a) && a.key.is_empty()) && !web_model_valid(cfg, model) {
                 return web_failure(call, "Select an available model")
             }
-            if web_lookup(store.db, "SELECT stand_in FROM rs_agents WHERE session_id=?1", id) is .Some(label) && !label.is_empty() {
+            if is_main && web_lookup(store.db, "SELECT stand_in FROM rs_agents WHERE session_id=?1", id) is .Some(label) && !label.is_empty() {
                 if (try marrow.ribo_things.get_place(store, id)) is .Ok(.Some(place)) && place.name == label {
                     let title = truncate_preview(prompt, 70u64)
                     if (try marrow.mito_threads.SessionStore.open(path)) is .Ok(s) {
@@ -440,11 +585,16 @@ priv fn web_dispatch(vcs: marrow.ribo_client.VcsService, binding: ChordHoldBindi
                     }
                 }
             }
+            let sa_meta: Option<SubagentRunMeta> = if !is_main { subagents_run_meta(store.db, conv_key, cid, id) } else { .None }
             let req = ChatSendRequest {
-                prompt, attachments, web_author: .Some(author), principal: principal.clone(), conversation_id: .Some(cid), thing_id: .Some("chat-$id"), place_id: id.clone(),
-                model: json_opt_str_field(model, "model"), thinking_level: json_opt_str_field(model, "thinking"), web_session: true,
+                prompt, attachments, web_author: .Some(author), principal: principal.clone(), conversation_id: .Some(cid), thing_id: .Some(if is_main { "chat-$id" } else { "chat-$id-$conv_key" }), place_id: id.clone(),
+                model: json_opt_str_field(model, "model"), thinking_level: json_opt_str_field(model, "thinking"), web_session: true, subagent: sa_meta,
             }
-            if (try web_turn(store.db, id, "{\"kind\":\"busy\"}", "{}")).is_err() { return web_failure(call, "Could not start conversation") }
+            if is_main {
+                if (try web_turn(store.db, id, "{\"kind\":\"busy\"}", "{}")).is_err() { return web_failure(call, "Could not start conversation") }
+            } else {
+                let _ = try subagents_set_status(store.db, conv_key, "running", "")
+            }
             out.start_chat = .Some(PendingChatLaunch { call_id: call, hold_id: binding.hold_id, origin, req })
             return web_result(call, "null")
         }
@@ -452,16 +602,41 @@ priv fn web_dispatch(vcs: marrow.ribo_client.VcsService, binding: ChordHoldBindi
     .Error { call_id: call, error_json: roam_error("unsupported_method", "$contract method $method is unavailable") }
 }
 
-// Only an uploaded file directly in this session's attachment folder can
-// contribute bytes. Other mentions retain their identity without reading paths.
-priv fn web_message_parts(db: marrow.cyto_sqlite.Db, session: str, parts: [std.json.Value])
+priv const MENTION_TOTAL_TEXT_MAX_BYTES: u64 = 200u64 * 1024u64
+
+priv fn web_path_contained_in(resolved_target: str, resolved_root: str) -> bool {
+    if resolved_root.is_empty() { return false }
+    if resolved_root == "/" { return resolved_target.starts_with("/") }
+    resolved_target == resolved_root || resolved_target.starts_with("$resolved_root/")
+}
+
+// Expands both uploaded session attachments and workspace `@` file mentions
+// using strict canonical root containment (`Fs.resolve`) + `read_regular_bounded_nofollow`
+// and upstream expansion budgets (50 KiB/mention, 200 KiB total text, 20 MiB/image up to 4).
+priv fn web_message_parts(db: marrow.cyto_sqlite.Db, session: str, parts: [std.json.Value], principal: str = "owner")
     -> Result<(str, Option<str>), str> needs { std.sys.Fs, marrow.cyto_sqlite.SqlSys } {
     let text = ""
     let offset = 0u64
     let mentions: Vec<str> = []
     let blocks: Vec<str> = []
     let images = 0u64
-    let remaining = marrow.ribo_client.IMAGE_MAX
+    let text_remaining = MENTION_TOTAL_TEXT_MAX_BYTES
+    let upload_remaining = marrow.ribo_client.IMAGE_MAX
+    let data_opt = prefs_data_dir(db)
+    let workspace_roots: Vec<str> = []
+    if data_opt is .Some(data) {
+        if (try marrow.mito_threads.SessionStore.open("$data/server/store.sqlite")) is .Ok(s) {
+            let caller = marrow.mito_threads.SessionPrincipal.Person { person_id: principal.clone(), name: principal.clone() }
+            let can_read = (try s.effective_workspace_role(session, caller)) is .Ok(.Some(r)) && r != .None
+            if can_read && (try s.get_agent_by_session(session)) is .Ok(.Some(agent))
+                && agent.location is .Some(loc) && loc.machine == "local" && !loc.folder.is_empty() {
+                if (try std.sys.Fs.resolve(loc.folder)) is .Ok(real_ws) {
+                    workspace_roots.push(real_ws)
+                }
+            }
+            s.close()
+        }
+    }
     for part in parts {
         if part is .Str(words) {
             text.push(words)
@@ -482,15 +657,16 @@ priv fn web_message_parts(db: marrow.cyto_sqlite.Db, session: str, parts: [std.j
         let outcome = "unavailable"
         if kind == "pi.files.file" && json_opt_str_field(subject, "machine") == .Some("local") {
             let path = json_opt_str_field(subject, "path") ?? return .Err("Invalid attachment")
-            let data = prefs_data_dir(db) ?? return .Err("No upload directory")
+            let data = data_opt ?? return .Err("No upload directory")
             let folder = "$data/uploads/$session"
-            if (try std.path.parent(path)) == .Ok(folder.clone()) {
+            let is_upload = (try std.path.parent(path)) == .Ok(folder.clone())
+            if is_upload {
                 if (try std.sys.Fs.resolve(folder)) != .Ok(folder.clone()) || std.path.normalize(path) != path {
                     return .Err("Invalid attachment folder")
                 }
-                let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, remaining)
+                let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, upload_remaining)
                     else { return .Err("Attachment unavailable or too large") }
-                remaining -= raw.len()
+                upload_remaining -= raw.len()
                 if marrow.ribo_client.image_type_of_bytes(raw.view_of()) is .Some(mime) {
                     if images >= MENTION_MAX_IMAGES_PER_INPUT { return .Err("Too many images") }
                     images += 1
@@ -499,10 +675,45 @@ priv fn web_message_parts(db: marrow.cyto_sqlite.Db, session: str, parts: [std.j
                     outcome = "expanded"
                 } else {
                     let file = (try std.text.from_utf8_slice(raw.view_of())).ok()
-                    let content: Option<str> = if file is .Some(t) { .Some(cut_text(t, MENTION_MAX_LINES, MENTION_MAX_BYTES).text) } else { .None }
+                    let budget = std.num.min(MENTION_MAX_BYTES, text_remaining)
+                    let content: Option<str> = if file is .Some(t) && budget > 0u64 { .Some(cut_text(t, MENTION_MAX_LINES, budget).text) } else { .None }
+                    if content is .Some(c) { text_remaining = if c.len() >= text_remaining { 0u64 } else { text_remaining - c.len() } }
                     let xml = format_file_mention_xml(mentions.len() + 1, "local", path, label, content).xml
                     blocks.push("{\"type\":\"text\",\"text\":${std.json.encode(xml)}}")
                     if content is .Some(c) { outcome = if c.len() == raw.len() { "expanded" } else { "cut" } }
+                }
+            } else if path.starts_with("/") && !path.contains("\0") && !workspace_roots.is_empty() {
+                // Workspace `@` file mention: strictly enforce canonical root containment and reject symlink escapes.
+                let lstat_ok = (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File
+                let resolved_opt = (try std.sys.Fs.resolve(path)).ok()
+                let contained = false
+                if lstat_ok && resolved_opt is .Some(rpath) {
+                    for root in workspace_roots {
+                        if web_path_contained_in(rpath, root) { contained = true; break }
+                    }
+                    if contained {
+                        let read_cap = marrow.ribo_client.IMAGE_MAX
+                        if (try std.sys.Fs.read_regular_bounded_nofollow(rpath, read_cap)) is .Ok(raw) {
+                            if marrow.ribo_client.image_type_of_bytes(raw.view_of()) is .Some(mime) {
+                                if images < MENTION_MAX_IMAGES_PER_INPUT {
+                                    images += 1
+                                    let encoded = std.enc.base64_str(raw.view_of(), .Standard)
+                                    blocks.push("{\"type\":\"image\",\"mimeType\":\"$mime\",\"data\":\"$encoded\"}")
+                                    outcome = "expanded"
+                                }
+                            } else if text_remaining > 0u64 {
+                                let file = (try std.text.from_utf8_slice(raw.view_of())).ok()
+                                let budget = std.num.min(MENTION_MAX_BYTES, text_remaining)
+                                let content: Option<str> = if file is .Some(t) { .Some(cut_text(t, MENTION_MAX_LINES, budget).text) } else { .None }
+                                if content is .Some(c) {
+                                    text_remaining = if c.len() >= text_remaining { 0u64 } else { text_remaining - c.len() }
+                                    let xml = format_file_mention_xml(mentions.len() + 1, "local", rpath, label, .Some(c.clone())).xml
+                                    blocks.push("{\"type\":\"text\",\"text\":${std.json.encode(xml)}}")
+                                    outcome = if c.len() == raw.len() { "expanded" } else { "cut" }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else if kind == WEB_WIDGET {

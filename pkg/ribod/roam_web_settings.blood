@@ -185,3 +185,187 @@ priv fn web_forward_call(db: marrow.cyto_sqlite.Db, params: str, principal: str,
     let row = ports_human_set_public(db, "owner", id, on) ?? return web_failure(call, "Cannot change port")
     web_result(call, web_forward(row))
 }
+
+priv fn web_ports_forwards_values(db: marrow.cyto_sqlite.Db, params: str) -> Option<Vec<str>>
+    needs { marrow.cyto_sqlite.SqlSys } {
+    let tid = json_opt_str_field(params, "thing") ?? WEB_PORTS_FORWARDS_KIND
+    if (try ports_init_db(db)).is_err() { return .None }
+    let disabled = pt_get_disabled(db, tid)
+    .Some([std.json.encode(disabled), "\"Port forwards\""])
+}
+
+priv fn web_ports_forwards_call(db: marrow.cyto_sqlite.Db, params: str, principal: str, call: u64, method: u64, body: str, now: i64)
+    -> marrow.ribo_chord.WireFrame needs { marrow.cyto_sqlite.SqlSys } {
+    let ws = web_id(params)
+    let tid = json_opt_str_field(params, "thing") ?? WEB_PORTS_FORWARDS_KIND
+    if !web_live(db, ws) { return web_failure(call, "Workspace unavailable") }
+    // Methods sorted (4): 0:closePort, 1:forwardPort, 2:forwardsOn, 3:switchTool
+    if method == 0u64 {
+        let machine = json_opt_str_field(body, "machine") ?? "local"
+        let port = json_opt_u64_field(body, "port") ?? return web_failure(call, "Missing port")
+        match try ports_worker_close(db, tid, machine, port) {
+            .Ok(.Some(row)) => return web_result(call, web_forward(row))
+            .Ok(.None) => return web_result(call, "null")
+            .Err(e) => return web_failure(call, "$e")
+        }
+    }
+    if method == 1u64 {
+        let machine = json_opt_str_field(body, "machine") ?? "local"
+        let port = json_opt_u64_field(body, "port") ?? return web_failure(call, "Missing port")
+        let name = json_opt_str_field(body, "name") ?? ""
+        match try ports_human_open(db, "owner", machine, port, name, principal, now) {
+            .Ok(row) => return web_result(call, web_forward(row))
+            .Err(e) => return web_failure(call, "$e")
+        }
+    }
+    if method == 2u64 {
+        let machine = json_opt_str_field(body, "machine") ?? "local"
+        let rows = pt_list_machine_forwards(db, machine)
+        let out: Vec<str> = []
+        for r in rows { out.push(web_forward(r)) }
+        return web_result(call, "{\"rows\":[${std.text.join(out, ",")}],\"moreAfter\":false}")
+    }
+    if method == 3u64 {
+        let tool = json_opt_str_field(body, "tool") ?? return web_failure(call, "Missing tool")
+        let on = ht_json_bool(body, "on") ?? return web_failure(call, "Missing on")
+        match try ports_set_switch(db, tid, tool, on) {
+            .Ok(sw) => return web_result(call, std.json.encode(sw.disabled))
+            .Err(e) => return web_failure(call, "$e")
+        }
+    }
+    .Error { call_id: call, error_json: roam_error("unsupported_method", "Unknown pi.ports.forwards method $method") }
+}
+
+priv fn ports_extract_cookie_token(cookie_hdr: str) -> Option<str> {
+    for part in cookie_hdr.split(";") {
+        let trimmed = part.trim()
+        if trimmed.starts_with("pi_session=") {
+            let v = trimmed["pi_session=".len()..].trim()
+            if !v.is_empty() { return .Some(v.clone()) }
+        }
+        if trimmed.starts_with("pi_roam_session=") {
+            let v = trimmed["pi_roam_session=".len()..].trim()
+            if !v.is_empty() { return .Some(v.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn ports_proxy_authenticate(
+    req: HttpRequest,
+    db: marrow.cyto_sqlite.Db,
+    admission: marrow.ribo_things.RoamAdmission,
+    now_ms: i64,
+) -> bool needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+    let tok_opt: Option<str> = .None
+    if req.headers.get_cloned_str("authorization") is .Some(auth_hdr) {
+        if auth_hdr.starts_with("Bearer ") {
+            let t = auth_hdr[7u64..].trim()
+            if !t.is_empty() { tok_opt = .Some(t.clone()) }
+        }
+    }
+    if tok_opt.is_none() {
+        if req.headers.get_cloned_str("cookie") is .Some(ck) {
+            tok_opt = ports_extract_cookie_token(ck)
+        }
+    }
+    if tok_opt.is_none() {
+        tok_opt = parse_query_param(req.query, marrow.ribo_auth.URL_TOKEN_PARAM)
+    }
+    let .Some(tok) = tok_opt else { return false }
+    match try marrow.ribo_auth.verify_sign_in(db, tok, now_ms, .LocalLoopback) {
+        .Ok(.Valid { record, .. }) => admission.effective_role(record.person, .None) == .Owner
+        _ => false
+    }
+}
+
+priv fn ports_is_hop_by_hop(name_lower: str) -> bool {
+    match name_lower {
+        "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization"
+        | "te" | "trailers" | "transfer-encoding" | "upgrade" | "host" | "cookie" | "authorization" => true
+        _ => false
+    }
+}
+
+/// Live authenticated HTTP reverse proxy for `/x/pi.ports/<fid>/<rest...>`:
+/// - Strictly validates `<fid>` against `^[a-z0-9]{1,24}$` and `roam_ports_forwards`
+/// - Rejects non-loopback targets (only `pi.environments.this-device` via loopback `RoamNetFfi.tcp_connect`)
+/// - Enforces live authentication + revocation checks for private (`!is_public`) forwards
+priv fn ports_proxy_http(
+    req: HttpRequest,
+    db: marrow.cyto_sqlite.Db,
+    admission: marrow.ribo_things.RoamAdmission,
+    now_ms: i64,
+) -> Vec<u8> needs { RoamNetFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+    // Path form: /x/pi.ports/<fid> or /x/pi.ports/<fid>/<rest...>
+    let prefix = "/x/pi.ports/"
+    if !req.path.starts_with(prefix) {
+        return build_http_response(404u16, "Not Found", "application/json", "{\"error\":\"not found\"}")
+    }
+    let tail = req.path[prefix.len()..]
+    let slash_idx = (try tail.find("/")).ok()
+    let (fid, rest_path) = match slash_idx {
+        .Some(idx) => (tail[0u64..idx].clone(), tail[idx..].clone())
+        .None => (tail.clone(), "/")
+    }
+    if !pt_valid_forward_id(fid) {
+        return build_http_response(400u16, "Bad Request", "application/json", "{\"error\":\"invalid forward id\"}")
+    }
+    let .Some(row) = pt_get_forward_by_id(db, fid) else {
+        return build_http_response(404u16, "Not Found", "application/json", "{\"error\":\"unknown forward\"}")
+    }
+    let (_, machine_kind, _) = pt_machine_meta(db, row.machine_id)
+    if machine_kind != "pi.environments.this-device" || row.port == 0u64 || row.port > 65_535u64 {
+        return build_http_response(403u16, "Forbidden", "application/json", "{\"error\":\"non-loopback target rejected\"}")
+    }
+    if !row.is_public && !ports_proxy_authenticate(req, db, admission, now_ms) {
+        return build_http_response(401u16, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}")
+    }
+    // Connect strictly to 127.0.0.1:<row.port> via RoamNetFfi.tcp_connect.
+    let fd_out: Vec<i32> = [0i32]
+    let rc = RoamNetFfi.tcp_connect(row.port.to_u16(), 3000, mut fd_out)
+    if rc < 0 {
+        return build_http_response(502u16, "Bad Gateway", "application/json", "{\"error\":\"upstream unreachable\"}")
+    }
+    let up_fd = fd_out[0]
+    defer RoamNetFfi.close(up_fd)
+    let up_target = if req.query.is_empty() { rest_path } else { "$rest_path?${req.query}" }
+    let out_req = std.bytes.Bytes.with_capacity(512u64 + req.body.len())
+    out_req.push_str("${req.method} $up_target HTTP/1.1\r\n")
+    out_req.push_str("Host: 127.0.0.1:${row.port}\r\n")
+    out_req.push_str("Connection: close\r\n")
+    for k in req.headers.keys_view() {
+        let low = std.text.ascii_lower_str(k)
+        if ports_is_hop_by_hop(low) || low == "content-length" { continue }
+        if req.headers.get_cloned_str(k) is .Some(v) {
+            let safe_v = v.replace("\r", "").replace("\n", "")
+            out_req.push_str("$k: $safe_v\r\n")
+        }
+    }
+    let body_bytes = std.bytes.of_str(req.body)
+    if !body_bytes.is_empty() {
+        out_req.push_str("Content-Length: ${body_bytes.len()}\r\n")
+    }
+    out_req.push_str("\r\n")
+    if !body_bytes.is_empty() { out_req.push_bytes(body_bytes.view_of()) }
+    if RoamNetFfi.write_all(up_fd, out_req.view_of(), 3000) < 0 {
+        return build_http_response(502u16, "Bad Gateway", "application/json", "{\"error\":\"upstream write failed\"}")
+    }
+    let resp = std.bytes.Bytes.new()
+    let chunk = Vec.filled<u8>(8192u64, 0u8)
+    let max_resp = 4u64 * 1024u64 * 1024u64
+    loop {
+        let n_out: Vec<u64> = [0u64]
+        let rrc = RoamNetFfi.read_fd(up_fd, mut chunk, 3000, mut n_out)
+        if rrc < 0 { break }
+        let n = n_out[0]
+        if n == 0u64 { break }
+        let take = std.num.min(n, max_resp - resp.len())
+        resp.push_bytes(chunk.view_of()[0u64..take])
+        if resp.len() >= max_resp { break }
+    }
+    if resp.is_empty() {
+        return build_http_response(502u16, "Bad Gateway", "application/json", "{\"error\":\"empty upstream response\"}")
+    }
+    std.bytes.Bytes.into_vec(move resp)
+}

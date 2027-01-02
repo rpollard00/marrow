@@ -1110,8 +1110,26 @@ priv fn web_mcp_catalog(name: str, transport: str) -> Option<(str, str)>
     web_mcp_catalog_checked(name, transport).ok()
 }
 
+priv const WEB_MCP_FILE_STATUS: str = "pi.mcp.file-status"
+priv const WEB_MCP_FILE_REPORT: str = "pi.mcp.file-report"
+priv const WEB_MCP_SERVER_TOOLS: str = "pi.mcp.server-tools"
+priv const WEB_MCP_SERVER_TOOLS_SWITCHES: [str; 6] = [
+    "config", "configure", "reconnect", "ask_sign_in", "make", "manage",
+]
+
+priv struct McpOAuthPending {
+    attempt_id: str
+    thing_id: str
+    principal: str
+    state: str
+    redirect_url: str
+    verifier: str
+    expires_at: i64
+    completed_code: Option<str> = .None
+}
+
 priv fn web_mcp_values(db: marrow.cyto_sqlite.Db, id: str, name: str) -> Option<Vec<str>> needs { marrow.cyto_sqlite.SqlSys } {
-    let .Ok(st) = try db.prepare("SELECT alias,schemas,tools,transport,status_kind,status_error FROM roam_mcp_servers WHERE thing=?1") else { return .None }
+    let .Ok(st) = try db.prepare("SELECT alias,schemas,tools,transport,status_kind,status_error,oauth_token,oauth_source FROM roam_mcp_servers WHERE thing=?1") else { return .None }
     defer st.finalize()
     if (try st.bind_text(1, id)).is_err() || (try st.step()) != .Ok(.Row) { return .None }
     let alias = std.json.encode((try st.col_text(0)).ok() ?? "")
@@ -1120,11 +1138,130 @@ priv fn web_mcp_values(db: marrow.cyto_sqlite.Db, id: str, name: str) -> Option<
     let transport = (try st.col_text(3)).ok() ?? return .None
     let status_kind = (try st.col_text(4)).ok() ?? "connected"
     let status_error = (try st.col_text(5)).ok() ?? ""
+    let oauth_token = (try st.col_text(6)).ok() ?? ""
+    let oauth_source = (try st.col_text(7)).ok() ?? ""
+    let signed_in = if oauth_token.is_empty() { "false" } else { "true" }
+    let source = if oauth_source.is_empty() { "null" } else { oauth_source }
     let status = web_mcp_status_json(status_kind, status_error)
-    .Some([alias, schemas, "\"\"", name.clone(), "{}", "false", "null", status, tools, transport])
+    // State slots sorted (10): 0:alias, 1:inputSchemas, 2:instructions, 3:name, 4:outputSchemas, 5:signedIn, 6:source, 7:status, 8:tools, 9:transport
+    .Some([alias, schemas, "\"\"", name.clone(), "{}", signed_in, source, status, tools, transport])
 }
 
-priv fn web_mcp_call(db: marrow.cyto_sqlite.Db, id: str, call: u64, method: u64, body: str) -> marrow.ribo_chord.WireFrame
+priv fn web_mcp_complete_oauth_callback(
+    mut host: DaemonHost,
+    db: marrow.cyto_sqlite.Db,
+    state: str,
+    code: str,
+    now_ms: i64,
+) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    let .Some(pending) = host.mcp_oauth_pending.lookup(state) else { return false }
+    if pending.expires_at <= now_ms {
+        let _ = host.mcp_oauth_pending.remove(state)
+        return false
+    }
+    let updated = pending.clone()
+    updated.completed_code = .Some(code.clone())
+    host.mcp_oauth_pending.insert(state.clone(), updated)
+    let source_json = r#"{"label":{"namespace":"pi.mcp","key":"oauthSignIn","params":[]}}"#
+    let ok = web_sql(
+        db,
+        "UPDATE roam_mcp_servers SET oauth_token=?2, oauth_source=?3, status_kind='connected', status_error='' WHERE thing=?1",
+        [pending.thing_id.clone(), code.clone(), source_json],
+    )
+    ok
+}
+
+priv fn web_mcp_call(
+    mut host: DaemonHost,
+    db: marrow.cyto_sqlite.Db,
+    id: str,
+    principal: str,
+    call: u64,
+    method: u64,
+    body: str,
+    now_ms: i64,
+) -> marrow.ribo_chord.WireFrame
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, marrow.sys.PiSysFfi } {
+    if web_lookup(db, "SELECT name FROM rs_things WHERE id=?1", id).is_none() { return web_failure(call, "Unknown MCP server") }
+    // Granted methods sorted (7): 0:call, 1:reconnect, 2:setAlias, 3:setTransport, 4:signIn, 5:signOut, 6:startSignIn
+    if method == 2u64 {
+        let alias = json_opt_str_field(body, "alias") ?? return web_failure(call, "Missing alias")
+        if alias.len() <= 100u64 && !web_mcp_has_ctrl_byte(alias) && alias.trim() == alias
+            && web_sql(db, "UPDATE roam_mcp_servers SET alias=?2 WHERE thing=?1", [id.clone(),alias]) {
+            return web_result(call, "null")
+        }
+        return web_failure(call, "Invalid alias")
+    }
+    if method == 6u64 {
+        // startSignIn: { method: str } -> AttemptId (registers pending state for /x/pi.auth/callback)
+        let _ = json_opt_str_field(body, "method") ?? "oauth"
+        let .Ok(attempt_id) = try mint_uuid_v4() else { return web_failure(call, "Cannot allocate sign-in attempt") }
+        let .Ok(state) = csprng_hex(16u64) else { return web_failure(call, "Cannot allocate OAuth state") }
+        let .Ok(verifier) = csprng_hex(32u64) else { return web_failure(call, "Cannot allocate PKCE verifier") }
+        let origin = if host.relay_base is .Some(rb) { rb.clone() }
+            else if host.listen_port > 0u16 { "http://127.0.0.1:${host.listen_port}" }
+            else { "http://127.0.0.1" }
+        let redirect_url = "$origin${marrow.ribo_auth.OAUTH_CALLBACK_PATH}"
+        // Prune expired pending entries
+        for k in host.mcp_oauth_pending.keys_view().to_vec() {
+            if host.mcp_oauth_pending.get_view(k) is .Some(e) && e.expires_at <= now_ms {
+                let _ = host.mcp_oauth_pending.remove(k)
+            }
+        }
+        host.mcp_oauth_pending.insert(state.clone(), McpOAuthPending {
+            attempt_id: attempt_id.clone(),
+            thing_id: id.clone(),
+            principal: principal.clone(),
+            state: state.clone(),
+            redirect_url: redirect_url.clone(),
+            verifier,
+            expires_at: now_ms + WEB_SIGN_IN_DEADLINE_MS,
+            completed_code: .None,
+        })
+        return web_result(call, std.json.encode(attempt_id))
+    }
+    if method == 4u64 {
+        // signIn: { attempt: AttemptId } (or manual token/code completion) -> null
+        let attempt = json_opt_str_field(body, "attempt") ?? ""
+        let token = json_opt_str_field(body, "token") ?? ""
+        let matched_state: Option<str> = .None
+        let completed_code: Option<str> = .None
+        if !attempt.is_empty() {
+            for k in host.mcp_oauth_pending.keys_view().to_vec() {
+                if host.mcp_oauth_pending.get_view(k) is .Some(p) && p.attempt_id == attempt && p.thing_id == id && p.expires_at > now_ms {
+                    matched_state = .Some(k.clone())
+                    completed_code = p.completed_code.clone()
+                    break
+                }
+            }
+        }
+        let eff_token = if !token.is_empty() { token } else { completed_code ?? "" }
+        if eff_token.is_empty() {
+            return web_failure(call, "MCP OAuth sign-in is not complete")
+        }
+        if matched_state is .Some(st_key) { let _ = host.mcp_oauth_pending.remove(st_key) }
+        let source_json = r#"{"label":{"namespace":"pi.mcp","key":"oauthSignIn","params":[]}}"#
+        if !web_sql(db, "UPDATE roam_mcp_servers SET oauth_token=?2, oauth_source=?3, status_kind='connected', status_error='' WHERE thing=?1", [id.clone(), eff_token, source_json]) {
+            return web_failure(call, "Cannot save MCP sign-in")
+        }
+        return web_result(call, "null")
+    }
+    if method == 5u64 {
+        // signOut: {} -> null
+        for k in host.mcp_oauth_pending.keys_view().to_vec() {
+            if host.mcp_oauth_pending.get_view(k) is .Some(p) && p.thing_id == id {
+                let _ = host.mcp_oauth_pending.remove(k)
+            }
+        }
+        if !web_sql(db, "UPDATE roam_mcp_servers SET oauth_token='', oauth_source='' WHERE thing=?1", [id.clone()]) {
+            return web_failure(call, "Cannot clear MCP sign-in")
+        }
+        return web_result(call, "null")
+    }
+    web_mcp_call_db(db, id, call, method, body)
+}
+
+priv fn web_mcp_call_db(db: marrow.cyto_sqlite.Db, id: str, call: u64, method: u64, body: str) -> marrow.ribo_chord.WireFrame
     needs { marrow.cyto_sqlite.SqlSys, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, marrow.sys.PiSysFfi } {
     let name = web_lookup(db, "SELECT name FROM rs_things WHERE id=?1", id) ?? return web_failure(call, "Unknown MCP server")
     if method == 2u64 {
@@ -1177,6 +1314,57 @@ priv fn web_mcp_call(db: marrow.cyto_sqlite.Db, id: str, call: u64, method: u64,
         }
     }
     web_failure(call, "MCP operation failed")
+}
+
+priv fn web_mcp_file_status_values(host: DaemonHost, db: marrow.cyto_sqlite.Db, params: str) -> Option<Vec<str>>
+    needs { marrow.cyto_sqlite.SqlSys } {
+    let session = web_id(params)
+    if web_agent_id(db, session).is_none() { return .None }
+    let status = host.mcp_file_statuses.lookup(session) ?? "null"
+    .Some([status])
+}
+
+priv fn web_mcp_file_report_values(host: DaemonHost, db: marrow.cyto_sqlite.Db, params: str) -> Option<Vec<str>>
+    needs { marrow.cyto_sqlite.SqlSys } {
+    let session = web_id(params)
+    if web_agent_id(db, session).is_none() { return .None }
+    let missing = if host.mcp_file_statuses.contains(session) { "false" } else { "true" }
+    .Some([missing])
+}
+
+priv fn web_mcp_file_report_call(mut host: DaemonHost, db: marrow.cyto_sqlite.Db, params: str, call: u64, method: u64, body: str)
+    -> marrow.ribo_chord.WireFrame needs { marrow.cyto_sqlite.SqlSys } {
+    let session = web_id(params)
+    if web_agent_id(db, session).is_none() { return web_failure(call, "Session unavailable") }
+    if method != 0u64 { return .Error { call_id: call, error_json: roam_error("unsupported_method", "Unknown file-report method $method") } }
+    let status = roam_raw(body, "status") ?? return web_failure(call, "Missing status")
+    let kind = json_opt_str_field(status, "kind") ?? ""
+    if kind != "reading" && kind != "known" { return web_failure(call, "Invalid FileStatus kind") }
+    host.mcp_file_statuses.insert(session, status)
+    web_result(call, "null")
+}
+
+priv fn web_mcp_server_tools_call(db: marrow.cyto_sqlite.Db, params: str, call: u64, method: u64, body: str)
+    -> marrow.ribo_chord.WireFrame needs { marrow.cyto_sqlite.SqlSys } {
+    if method != 0u64 { return .Error { call_id: call, error_json: roam_error("unsupported_method", "Unknown mcp.server-tools method $method") } }
+    let tool = json_opt_str_field(body, "tool") ?? return web_failure(call, "Missing tool")
+    let on = ht_json_bool(body, "on") ?? return web_failure(call, "Missing on")
+    let known = false
+    for sw in WEB_MCP_SERVER_TOOLS_SWITCHES { if sw == tool { known = true; break } }
+    if !known { return web_failure(call, "Unknown MCP server tool switch: $tool") }
+    let _ = tool_sets_init_db(db)
+    let tid = json_opt_str_field(params, "thing") ?? WEB_MCP_SERVER_TOOLS
+    let ws = web_id(params)
+    let cur = ts_split_csv(web_lookup(db, "SELECT disabled_csv FROM roam_ts_things WHERE thing_id=?1", tid) ?? "")
+    let next: Vec<str> = []
+    for item in cur { if item != tool && !item.is_empty() { next.push(item.clone()) } }
+    if !on { next.push(tool.clone()) }
+    next.sort()
+    let _ = web_sql(db,
+        "INSERT INTO roam_ts_things(thing_id, kind_name, workspace_id, disabled_csv) VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(thing_id) DO UPDATE SET disabled_csv=excluded.disabled_csv",
+        [tid, WEB_MCP_SERVER_TOOLS, ws, std.text.join(next, ",")])
+    web_result(call, std.json.encode(next))
 }
 
 priv fn web_mcp_servers_with_opts(db: marrow.cyto_sqlite.Db, session: str, cwd: str, home: str, files: bool)
