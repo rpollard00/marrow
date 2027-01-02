@@ -138,6 +138,12 @@ for doc_asset in \
 done
 echo "[release-test] PASS: tarball layout, \$ORIGIN/../lib RPATH, bundled OpenSSL/SQLite, and docs/examples verified"
 
+# Verify shipped branding on extracted tarball web bundle and .desktop file.
+python3 "$ROOT/scripts/check-shipped-branding.py" \
+    --web-dir "${TAR_ROOT}/share/marrow/roam-web" \
+    --desktop "${TAR_ROOT}/share/applications/ribo.desktop"
+echo "[release-test] PASS: shipped-artifact branding guardrail verified"
+
 # 3. Execute mito & ribod directly on the HOST OS (catches Arch->Ubuntu SONAME & GLIBC breaks!).
 MITO_VER_OUT="$("${TAR_ROOT}/bin/mito" --version)"
 RIBOD_VER_OUT="$("${TAR_ROOT}/bin/ribod" --version)"

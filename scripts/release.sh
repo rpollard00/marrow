@@ -470,88 +470,14 @@ Icon=ribo
 Terminal=false
 Categories=Development;IDE;
 MimeType=x-scheme-handler/com.earendil.pi-roam;
-StartupWMClass=com.earendil.pi-roam
+StartupWMClass=ribo
 EOF
 
-cat > "${SHARE_ICONS}/ribo.svg" <<'EOF'
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="28" fill="#111318"/>
-  <circle cx="64" cy="64" r="42" fill="none" stroke="#e25845" stroke-width="8"/>
-  <circle cx="64" cy="64" r="22" fill="#e25845" opacity="0.22"/>
-  <circle cx="64" cy="64" r="11" fill="#f3f5f8"/>
-  <circle cx="94" cy="36" r="7" fill="#e8b85c"/>
-  <circle cx="34" cy="92" r="7" fill="#5cc4c0"/>
-</svg>
-EOF
+cp "$ROOT/assets/ribo.svg" "${SHARE_ICONS}/ribo.svg"
 
 SHARE_ICONS_256="${STAGE_DIR}/share/icons/hicolor/256x256/apps"
 mkdir -p "$SHARE_ICONS_256"
-python3 - "${SHARE_ICONS_256}/ribo.png" <<'PY'
-import math, struct, sys, zlib
-
-W = H = 256
-out_path = sys.argv[1]
-
-def blend(dst, src, a):
-    if a <= 0.0:
-        return dst
-    if a >= 1.0:
-        return src
-    ia = 1.0 - a
-    return (
-        int(dst[0] * ia + src[0] * a + 0.5),
-        int(dst[1] * ia + src[1] * a + 0.5),
-        int(dst[2] * ia + src[2] * a + 0.5),
-        255,
-    )
-
-bg = (0x11, 0x13, 0x18, 255)
-coral = (0xe2, 0x58, 0x45, 255)
-amber = (0xe8, 0xb8, 0x5c, 255)
-teal = (0x5c, 0xc4, 0xc0, 255)
-ivory = (0xf3, 0xf5, 0xf8, 255)
-
-rows = bytearray()
-for y in range(H):
-    rows.append(0)
-    for x in range(W):
-        # Rounded square background (r=56)
-        dx = max(56.0 - x, 0.0, x - (W - 1 - 56.0))
-        dy = max(56.0 - y, 0.0, y - (H - 1 - 56.0))
-        d_rr = math.hypot(dx, dy) - 56.0
-        if d_rr > 1.0:
-            rows.extend((0, 0, 0, 0))
-            continue
-        col = bg
-        alpha_mask = max(0.0, min(1.0, 0.5 - d_rr))
-        dc = math.hypot(x - 128.0, y - 128.0)
-        # Inner glow circle r=44
-        if dc < 45.0:
-            col = blend(col, coral, 0.22 * max(0.0, min(1.0, 44.5 - dc)))
-        # Membrane ring r=84, stroke width=16
-        d_ring = abs(dc - 84.0) - 8.0
-        if d_ring < 1.0:
-            col = blend(col, coral, max(0.0, min(1.0, 0.5 - d_ring)))
-        # Central nucleus r=22
-        if dc < 23.0:
-            col = blend(col, ivory, max(0.0, min(1.0, 22.5 - dc)))
-        # Ribosomal satellites: amber (188, 72) & teal (68, 184), r=14
-        da = math.hypot(x - 188.0, y - 72.0)
-        if da < 15.0:
-            col = blend(col, amber, max(0.0, min(1.0, 14.5 - da)))
-        dt = math.hypot(x - 68.0, y - 184.0)
-        if dt < 15.0:
-            col = blend(col, teal, max(0.0, min(1.0, 14.5 - dt)))
-        rows.extend((col[0], col[1], col[2], int(255 * alpha_mask + 0.5)))
-
-def chunk(tag, data):
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
-
-ihdr = struct.pack(">IIBBBBB", W, H, 8, 6, 0, 0, 0)
-png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
-with open(out_path, "wb") as f:
-    f.write(png)
-PY
+cp "$ROOT/assets/icons/ribo-256.png" "${SHARE_ICONS_256}/ribo.png"
 
 "$ROOT/scripts/build-roam-web.sh"
 stage_roam_web() {
