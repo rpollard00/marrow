@@ -65,20 +65,152 @@ priv fn web_plugin_read(db: marrow.cyto_sqlite.Db, method: u64, body: str) -> st
     fail .Invalid { message: "Unknown plugin row" }
 }
 
+priv fn web_source_updates_init(db: marrow.cyto_sqlite.Db) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    (try db.exec("CREATE TABLE IF NOT EXISTS web_source_updates (source TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, result_json TEXT NOT NULL, running_json TEXT NOT NULL DEFAULT '') STRICT;")).is_ok()
+        && (try db.exec("CREATE TABLE IF NOT EXISTS web_update_prefs (id INTEGER PRIMARY KEY, automatic INTEGER NOT NULL DEFAULT 0) STRICT;")).is_ok()
+}
+
+priv fn web_set_automatic_updates(db: marrow.cyto_sqlite.Db, on: bool) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    if !web_source_updates_init(db) { return false }
+    web_sql(db, "INSERT OR REPLACE INTO web_update_prefs(id, automatic) VALUES(1, ?1)", [if on { "1" } else { "0" }])
+}
+
+priv fn web_source_update_meta(db: marrow.cyto_sqlite.Db, source: str) -> (Option<str>, Option<str>) needs { marrow.cyto_sqlite.SqlSys } {
+    if web_lookup(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?1", "web_source_updates").is_none() {
+        return (.None, .None)
+    }
+    let .Ok(st) = try db.prepare("SELECT checked_at, result_json, running_json FROM web_source_updates WHERE source=?1 LIMIT 1") else { return (.None, .None) }
+    defer st.finalize()
+    if (try st.bind_text(1, source)).is_err() || (try st.step()) != .Ok(.Row) { return (.None, .None) }
+    let checked_at = st.col_i64(0)
+    let res = (try st.col_text(1)).ok() ?? ""
+    let running = (try st.col_text(2)).ok() ?? ""
+    let upd: Option<str> = if res.is_empty() { .None } else { .Some("{\"checkedAt\":$checked_at,\"result\":$res}") }
+    let run_opt: Option<str> = if running.is_empty() { .None } else { .Some(running) }
+    (upd, run_opt)
+}
+
+priv fn web_git_run(cwd: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, cwd)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = (try std.sys.Process.run(cmd)).ok() ?? return .None
+    .Some(out.stdout.trim())
+}
+
+priv fn web_git_source_info(dir: str) -> Option<(str, str, marrow.ribo_plugins.GitRef)> needs { std.sys.Fs, std.sys.Process } {
+    if !((try std.sys.Fs.exists("$dir/.git")).ok() ?? false) { return .None }
+    let url = web_git_run(dir, ["config", "--get", "remote.origin.url"]) ?? return .None
+    if url.is_empty() { return .None }
+    let commit = web_git_run(dir, ["rev-parse", "HEAD"]) ?? return .None
+    if commit.is_empty() { return .None }
+    let git_ref: marrow.ribo_plugins.GitRef = match web_git_run(dir, ["symbolic-ref", "--short", "HEAD"]) {
+        .Some(branch) if !branch.is_empty() => .Branch { name: branch }
+        _ => .Head
+    }
+    .Some((url, commit, git_ref))
+}
+
+priv fn web_encode_git_ref(r: marrow.ribo_plugins.GitRef) -> str {
+    match r {
+        .Branch { name } => "{\"kind\":\"branch\",\"name\":${std.json.encode(name)}}"
+        .Tag { name } => "{\"kind\":\"tag\",\"name\":${std.json.encode(name)}}"
+        .Commit { sha } => "{\"kind\":\"commit\",\"sha\":${std.json.encode(sha)}}"
+        .Head => r#"{"kind":"head"}"#
+    }
+}
+
+priv fn web_encode_git_artifact(url: str, commit: str, git_ref: marrow.ribo_plugins.GitRef) -> str {
+    "{\"kind\":\"git\",\"url\":${std.json.encode(url)},\"commit\":${std.json.encode(commit)},\"ref\":${web_encode_git_ref(git_ref)}}"
+}
+
+priv fn web_check_git_source(url: str, commit: str, git_ref: marrow.ribo_plugins.GitRef, cwd: str)
+    -> Result<marrow.ribo_plugins.UpdateCheckResult, str>
+    needs { std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    let running = marrow.ribo_plugins.SourceArtifact.Git { url: url.clone(), commit: commit.clone(), git_ref: git_ref.clone() }
+    let .Ok(env_map) = try std.sys.EnvMap.from([
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ]) else { return .Err("Cannot prepare git environment") }
+    provide { std.sys.Env.Fixed(move env_map) } {
+        match try marrow.ribo_plugins.source_update_git(url, running, cwd, .None) {
+            .Ok(res) => .Ok(res)
+            .Err(e) => .Err("$e")
+        }
+    }
+}
+
+priv fn web_update_git_source(
+    db: marrow.cyto_sqlite.Db,
+    data: str,
+    policy: marrow.ribo_auth.AdminPluginsPolicy,
+    raw_source: str,
+) -> Result<str, (str, str)>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, RoamNetFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+{
+    let .Ok(listed) = try control_list_sources(db) else { return .Err(("internal", "Cannot list plugin sources")) }
+    let matched: Option<str> = .None
+    for row in listed {
+        if raw_source == row.source || raw_source == "dir:${row.source}" || raw_source == "git:${row.source}" {
+            matched = .Some(row.source.clone())
+            break
+        }
+    }
+    let .Some(target_dir) = matched else { return .Err(("invalid", "Unknown plugin source")) }
+    let .Some((url, old_commit, git_ref)) = web_git_source_info(target_dir) else {
+        return .Err(("unavailable", "Automatic update checks are unavailable for local folder sources"))
+    }
+    let _ = web_check_git_source(url, old_commit, git_ref, target_dir)
+    let fetch_ref = match git_ref {
+        .Branch { name } => "refs/heads/$name"
+        .Head => "HEAD"
+        .Tag { name } => "refs/tags/$name"
+        .Commit { sha } => sha.clone()
+    }
+    if web_git_run(target_dir, ["fetch", "--", "origin", fetch_ref]).is_none() {
+        return .Err(("unavailable", "git fetch failed for $target_dir"))
+    }
+    if web_git_run(target_dir, ["reset", "--hard", "FETCH_HEAD"]).is_none() {
+        return .Err(("unavailable", "git reset failed for $target_dir"))
+    }
+    let new_commit = web_git_run(target_dir, ["rev-parse", "HEAD"]) ?? old_commit.clone()
+    let from_art = web_encode_git_artifact(url, old_commit, git_ref)
+    let to_art = web_encode_git_artifact(url, new_commit, git_ref)
+    if (try cp_catalog(data, policy)) is .Ok(view) {
+        let _ = try control_update_all_sources(view, data, policy, db, [target_dir.clone()])
+    }
+    let _ = web_source_updates_init(db)
+    let now_ms = RoamNetFfi.wall_ms()
+    let _ = web_sql(db,
+        "INSERT OR REPLACE INTO web_source_updates(source, checked_at, result_json, running_json) VALUES(?1, ?2, '', ?3)",
+        [target_dir.clone(), "$now_ms", to_art.clone()])
+    let label = std.json.encode(target_dir)
+    let src_key = std.json.encode("git:$target_dir")
+    let rollout = r#"{"kind":"owed","record":null,"why":"Apply to reload plugins"}"#
+    let changed = "{\"source\":$src_key,\"label\":$label,\"outcome\":{\"kind\":\"updated\",\"from\":$from_art,\"to\":$to_art}}"
+    .Ok("{\"kind\":\"changed\",\"sources\":[$changed],\"neededBy\":[],\"rollout\":$rollout,\"restartNeeded\":false}")
+}
+
 priv fn web_source_rows(db: marrow.cyto_sqlite.Db) -> str
     needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs } fails { ControlPluginError } {
     let rows: Vec<str> = []
     for row in control_list_sources(db)? {
         let label = std.json.encode(row.source)
-        let key = std.json.encode("dir:${row.source}")
+        let (upd_opt, run_opt) = web_source_update_meta(db, row.source)
+        let is_git = run_opt.is_some()
+        let key = std.json.encode(if is_git { "git:${row.source}" } else { "dir:${row.source}" })
+        let running = run_opt ?? "{\"kind\":\"dir\",\"path\":$label}"
+        let update = upd_opt ?? "null"
         let state = if std.sys.Fs.exists(row.source) ?? false { "ready" } else { "missing" }
-        rows.push("{\"source\":$key,\"label\":$label,\"listing\":{\"layer\":${std.json.encode(row.layer)},\"file\":null,\"shadows\":[]},\"pinned\":false,\"running\":{\"kind\":\"dir\",\"path\":$label},\"wanted\":null,\"repository\":\"\",\"plugins\":${std.json.encode(row.plugins)},\"boundary\":[],\"state\":{\"kind\":\"$state\"},\"update\":null}")
+        rows.push("{\"source\":$key,\"label\":$label,\"listing\":{\"layer\":${std.json.encode(row.layer)},\"file\":null,\"shadows\":[]},\"pinned\":false,\"running\":$running,\"wanted\":null,\"repository\":\"\",\"plugins\":${std.json.encode(row.plugins)},\"boundary\":[],\"state\":{\"kind\":\"$state\"},\"update\":$update}")
     }
     "[${std.text.join(rows, ",")}]"
 }
 
 priv fn web_plugin_action(db: marrow.cyto_sqlite.Db, path: str, data: str, policy: marrow.ribo_auth.AdminPluginsPolicy,
-    method: u64, body: str, dir: Option<str>) -> str needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    method: u64, body: str, dir: Option<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, RoamNetFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
     fails { ControlPluginError } {
     if method == 1 {
         let ticket = json_opt_str_field(body, "ticket") ?? fail .Invalid { message: "Missing ticket" }
@@ -99,9 +231,29 @@ priv fn web_plugin_action(db: marrow.cyto_sqlite.Db, path: str, data: str, polic
         return "[${std.text.join(json, ",")}]"
     }
     if method == 3 {
+        let now_ms = RoamNetFfi.wall_ms()
+        let _ = web_source_updates_init(db)
+        for row in control_list_sources(db)? {
+            if web_git_source_info(row.source) is .Some((url, commit, git_ref)) {
+                let running_json = web_encode_git_artifact(url, commit, git_ref)
+                let res_json = match web_check_git_source(url, commit, git_ref, row.source) {
+                    .Ok(.Available { to: .Git { url: tu, commit: tc, git_ref: tr } }) =>
+                        "{\"kind\":\"available\",\"to\":${web_encode_git_artifact(tu, tc, tr)}}"
+                    .Ok(.NoneAvailable) => r#"{"kind":"none"}"#
+                    .Ok(.Failed { why }) => "{\"kind\":\"failed\",\"why\":${std.json.encode(why)}}"
+                    .Ok(_) => r#"{"kind":"none"}"#
+                    .Err(why) => "{\"kind\":\"failed\",\"why\":${std.json.encode(why)}}"
+                }
+                let _ = web_sql(db,
+                    "INSERT OR REPLACE INTO web_source_updates(source, checked_at, result_json, running_json) VALUES(?1, ?2, ?3, ?4)",
+                    [row.source.clone(), "$now_ms", res_json, running_json])
+            } else {
+                let _ = web_sql(db, "DELETE FROM web_source_updates WHERE source=?1", [row.source.clone()])
+            }
+        }
         let sources = web_source_rows(db)?
         if (try db.exec("CREATE TABLE IF NOT EXISTS web_update_checks(id INTEGER PRIMARY KEY, checked INTEGER NOT NULL)")).is_err()
-            || !web_sql(db, "INSERT OR REPLACE INTO web_update_checks VALUES(1,?1)", ["${RoamNetFfi.wall_ms()}"]) {
+            || !web_sql(db, "INSERT OR REPLACE INTO web_update_checks VALUES(1,?1)", ["$now_ms"]) {
             fail .Db { message: "Cannot save plugin check time" }
         }
         return sources
@@ -149,13 +301,24 @@ priv fn web_plugin_action(db: marrow.cyto_sqlite.Db, path: str, data: str, polic
     let source = json_opt_str_field(body, "source")
     let targets: Vec<str> = []
     for row in control_list_sources(db)? {
-        if source == .Some("dir:${row.source}") || source == .Some(row.source.clone()) || method == 16 && source.is_none() {
+        if source == .Some("dir:${row.source}") || source == .Some("git:${row.source}") || source == .Some(row.source.clone()) || method == 16 && source.is_none() {
             targets.push(row.source.clone())
         }
     }
     if targets.is_empty() && (method != 16 || source.is_some()) { fail .Invalid { message: "Unknown plugin source" } }
-    if method == 10 { control_remove_source(db, targets[0])? }
-    else { let _ = control_update_all_sources(view, data, policy, db, targets.view_of())? }
+    if method == 10 {
+        control_remove_source(db, targets[0])?
+        if web_lookup(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?1", "web_source_updates").is_some() {
+            let _ = web_sql(db, "DELETE FROM web_source_updates WHERE source=?1", [targets[0].clone()])
+        }
+    } else if method == 16 && targets.len() == 1u64 && web_git_source_info(targets[0]).is_some() {
+        match web_update_git_source(db, data, policy, targets[0]) {
+            .Ok(res) => return res
+            .Err((_, msg)) => fail .Invalid { message: msg }
+        }
+    } else {
+        let _ = control_update_all_sources(view, data, policy, db, targets.view_of())?
+    }
     let changed: Vec<str> = []
     for target in targets {
         let label = std.json.encode(target)
@@ -188,5 +351,8 @@ priv fn web_plugin_info(dir: Option<str>, params: str) -> str needs { std.sys.Fs
 
 priv fn web_update_status(db: marrow.cyto_sqlite.Db) -> str needs { marrow.cyto_sqlite.SqlSys } {
     let stamp = web_lookup(db, "SELECT checked FROM web_update_checks WHERE id=?1", "1") ?? "0"
-    "{\"lastRunAt\":$stamp,\"automatic\":false,\"setIn\":null,\"running\":false}"
+    let auto = if web_lookup(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?1", "web_update_prefs").is_some() {
+        (web_lookup(db, "SELECT CAST(automatic AS TEXT) FROM web_update_prefs WHERE id=?1", "1") ?? "0") == "1"
+    } else { false }
+    "{\"lastRunAt\":$stamp,\"automatic\":$auto,\"setIn\":null,\"running\":false}"
 }

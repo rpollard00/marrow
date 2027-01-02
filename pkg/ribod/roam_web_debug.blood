@@ -31,6 +31,99 @@ priv fn web_debug_tasks(db: marrow.cyto_sqlite.Db, session: str) -> Option<str> 
         FROM tasks t JOIN owned o ON t.conversation_id=o.cid WHERE t.status!='terminal'", session)
 }
 
+priv fn web_debug_init_snapshots(db: marrow.cyto_sqlite.Db) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    (try db.exec("CREATE TABLE IF NOT EXISTS web_debug_snapshots (session TEXT NOT NULL, conversation TEXT NOT NULL, snapshot_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(session, conversation)) STRICT;")).is_ok()
+}
+
+priv fn web_debug_save_snapshot(
+    db_path: str,
+    session: str,
+    conversation: str,
+    system: marrow.mito_ai.SystemMessage,
+    tools: [marrow.mito_ai.ToolDef],
+    instructions: Option<str>,
+    compaction_json: str,
+    max_turns: Option<u32>,
+    system_entries: [u64],
+    now_ms: i64,
+) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let .Ok(db) = try marrow.cyto_sqlite.Db.open(db_path, marrow.cyto_sqlite.OPEN_READ_WRITE) else { return }
+    defer db.close()
+    let _ = try db.exec("PRAGMA busy_timeout = 5000;")
+    if !web_debug_init_snapshots(db) { return }
+    let content_parts: Vec<str> = []
+    for s in system.sections {
+        if !s.text.is_empty() { content_parts.push(s.text.clone()) }
+    }
+    let full_content = std.text.join(content_parts, "\n\n")
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        if max_turns is .Some(mt) { w.field_u64("maxTurns", mt.to_u64()) } else { w.field_null("maxTurns") }
+        if instructions is .Some(ins) { w.field_str("instructions", ins) } else { w.field_null("instructions") }
+        write_raw_json_field(mut w, "compaction", if compaction_json.is_empty() { "null" } else { compaction_json })
+        w.field_array("extensions") { mut exts =>
+            exts.object { mut e =>
+                e.field_str("name", "pi.tools.coding")
+                e.field_null("namespace")
+                e.field_array("tools") { mut ts =>
+                    for t in tools {
+                        if !t.name.contains("__") { ts.str(t.name) }
+                    }
+                }
+                e.field_array("sections") { mut ss =>
+                    for s in system.sections { ss.str(s.id) }
+                }
+                e.field_array("hooks") { mut _h => () }
+                e.field_array("tasks") { mut _tk => () }
+            }
+        }
+        w.field_array("tools") { mut ts => for t in tools { ts.str(t.name) } }
+        w.field_array("callable") { mut ts => for t in tools { ts.str(t.name) } }
+        w.field_array("sections") { mut ss => for s in system.sections { ss.str(s.id) } }
+        w.field_object("prompt") { mut p =>
+            p.field_str("content", full_content)
+            p.field_array("sections") { mut ps =>
+                for s in system.sections {
+                    ps.object { mut sec =>
+                        sec.field_str("key", s.id)
+                        sec.field_str("text", s.text)
+                    }
+                }
+            }
+            p.field_array("tools") { mut pt =>
+                for t in tools {
+                    pt.object { mut td =>
+                        td.field_str("name", t.name)
+                        td.field_str("description", t.description)
+                        let schema = if t.parameters_schema_json.trim().is_empty() { "{}" } else { t.parameters_schema_json }
+                        write_raw_json_field(mut td, "parameters", schema)
+                    }
+                }
+            }
+            p.field_array("systemEntries") { mut se =>
+                for eid in system_entries { se.u64(eid) }
+            }
+        }
+    }
+    let snap = w.finish()
+    let _ = web_sql(db,
+        "INSERT OR REPLACE INTO web_debug_snapshots(session, conversation, snapshot_json, updated_at) VALUES(?1, ?2, ?3, ?4)",
+        [session.clone(), conversation.clone(), snap, "$now_ms"])
+}
+
+priv fn web_debug_load_snapshot(db: marrow.cyto_sqlite.Db, session: str, conversation: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    if web_lookup(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?1", "web_debug_snapshots").is_none() {
+        return .None
+    }
+    let .Ok(st) = try db.prepare("SELECT snapshot_json FROM web_debug_snapshots WHERE session=?1 AND conversation=?2 LIMIT 1") else { return .None }
+    defer st.finalize()
+    if (try st.bind_text(1, session)).is_err() || (try st.bind_text(2, conversation)).is_err() { return .None }
+    if (try st.step()) != .Ok(.Row) { return .None }
+    (try st.col_text(0)).ok()
+}
+
 priv fn web_debug_call(db: marrow.cyto_sqlite.Db, session: str, call: u64, method: u64, body: str, data: str)
     -> marrow.ribo_chord.WireFrame needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi } {
     if web_agent_id(db, session).is_none() { return web_failure(call, "Session unavailable") }
@@ -119,14 +212,24 @@ priv fn web_debug_call(db: marrow.cyto_sqlite.Db, session: str, call: u64, metho
         return web_result(call, result)
     }
     if method == 0 {
-        let result = web_lookup(db, "WITH history AS (SELECT id,json_extract(record,'$$.payload_json') AS raw FROM entries
+        let conv_key = json_opt_str_field(body, "conversation") ?? "1"
+        let snap_opt = web_debug_load_snapshot(db, session, conv_key)
+        let snap_json = snap_opt ?? "{}"
+        let max_turns_raw = roam_raw(snap_json, "maxTurns") ?? "null"
+        let instructions_raw = roam_raw(snap_json, "instructions") ?? "null"
+        let fallback_comp = web_lookup(db, "SELECT compaction_json FROM web_conv_compaction WHERE session=?1 AND conversation='1'", session) ?? "null"
+        let compaction_raw = roam_raw(snap_json, "compaction") ?? fallback_comp
+        let extensions_raw = roam_raw(snap_json, "extensions") ?? "[]"
+        let tools_raw = roam_raw(snap_json, "tools") ?? "[]"
+        let callable_raw = roam_raw(snap_json, "callable") ?? "[]"
+        let sections_raw = roam_raw(snap_json, "sections") ?? "[]"
+        let prompt_raw = roam_raw(snap_json, "prompt") ?? r#"{"content":"","sections":[],"tools":[],"systemEntries":[]}"#
+        let base = web_lookup(db, "WITH history AS (SELECT id,json_extract(record,'$$.payload_json') AS raw FROM entries
                 WHERE conversation_id=(SELECT cid FROM web_conversations WHERE session=?1)),
             messages AS (SELECT id,coalesce(raw->>'data_json',raw) AS msg FROM history)
-            SELECT json_object('record',json(c.record),'agent',json_object(
+            SELECT json_object('record',json(c.record),
             'model',json_object('provider',json_extract(a.model_json,'$$.provider'),'modelId',json_extract(a.model_json,'$$.model')),
             'thinkingLevel',coalesce(json_extract(a.model_json,'$$.thinking'),'off'),'cwd',json_extract(a.location_json,'$$.folder'),
-            'maxTurns',null,'instructions',null,'compaction',null,'extensions',json('[]'),'tools',json('[]'),'callable',json('[]'),'sections',json('[]')),
-            'prompt',json_object('content','','sections',json('[]'),'tools',json('[]'),'systemEntries',json('[]')),
             'context',json_object('head',null,'entries',json((SELECT json_group_array(id ORDER BY id) FROM messages)),
                 'messages',json((SELECT json_group_array(json_object('role',iif(msg->>'role'='tool_result','toolResult',msg->>'role'),
                     'chars',length(coalesce(msg->>'text',msg->>'output',''))+length(coalesce(msg->>'thinking','')),
@@ -140,7 +243,14 @@ priv fn web_debug_call(db: marrow.cyto_sqlite.Db, session: str, call: u64, metho
                 WHERE scope_kind='conversation' AND owner_id=w.cid AND retired_at IS NULL AND kind IN ('pi.live','pi.usage','pi.assistant'))))
             FROM rs_agents a LEFT JOIN web_conversations w ON w.session=a.session_id
             LEFT JOIN conversations c ON c.id=w.cid WHERE a.session_id=?1", session) ?? return web_failure(call, "Cannot read conversation")
-        return web_result(call, result)
+        let rec_raw = roam_raw(base, "record") ?? "null"
+        let mod_raw = roam_raw(base, "model") ?? "null"
+        let think_raw = roam_raw(base, "thinkingLevel") ?? "\"off\""
+        let cwd_raw = roam_raw(base, "cwd") ?? "null"
+        let ctx_raw = roam_raw(base, "context") ?? "{}"
+        let docs_raw = roam_raw(base, "docs") ?? "{}"
+        let out_json = "{\"record\":$rec_raw,\"agent\":{\"model\":$mod_raw,\"thinkingLevel\":$think_raw,\"cwd\":$cwd_raw,\"maxTurns\":$max_turns_raw,\"instructions\":$instructions_raw,\"compaction\":$compaction_raw,\"extensions\":$extensions_raw,\"tools\":$tools_raw,\"callable\":$callable_raw,\"sections\":$sections_raw},\"prompt\":$prompt_raw,\"context\":$ctx_raw,\"docs\":$docs_raw}"
+        return web_result(call, out_json)
     }
     web_failure(call, "Unknown debug method")
 }

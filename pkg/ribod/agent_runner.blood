@@ -35,6 +35,7 @@ pub struct AgentRuntimeConfig {
     pub max_turns: u32 = 0u32
     pub tool_timeout_ms: u64 = 0u64
     pub system_prompt: str = DEFAULT_RIBO_SYSTEM_PROMPT
+    pub instructions_text: Option<str> = .None
     pub docs_dir: Option<str> = .None
     pub runtime_mode: marrow.mito_drivers.RuntimeMode = .ApprovalRequired
     pub mcp_servers: Vec<marrow.mito_drivers.McpServerSpec> = []
@@ -1424,6 +1425,159 @@ priv fn retry_generation(
     reserved? is .Reserved { result: .Running }
 }
 
+priv fn load_effective_compaction_config(
+    mailbox_path: Option<str>,
+    session_id: str,
+    conv_key: str,
+    model_key: str,
+) -> (marrow.cyto_runtime.ResolvedCompactionSettings, str) needs { marrow.cyto_sqlite.SqlSys } {
+    let enabled = true
+    let reserve: u64 = 16_384u64
+    let keep_recent: u64 = 20_000u64
+    let background: u64 = 0u64
+    let raw_stored: Option<str> = .None
+    if mailbox_path is .Some(db_path) {
+        if (try marrow.cyto_sqlite.Db.open(db_path, marrow.cyto_sqlite.OPEN_READ_ONLY)) is .Ok(db) {
+            if web_lookup(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?1", "web_conv_compaction").is_some() {
+                if (try db.prepare("SELECT compaction_json FROM web_conv_compaction WHERE session=?1 AND conversation=?2 LIMIT 1")) is .Ok(st) {
+                    if (try st.bind_text(1, session_id)).is_ok() && (try st.bind_text(2, conv_key)).is_ok() && (try st.step()) == .Ok(.Row) {
+                        raw_stored = (try st.col_text(0)).ok()
+                    }
+                    st.finalize()
+                }
+            }
+            db.close()
+        }
+    }
+    if raw_stored is .Some(raw) && !raw.is_empty() && raw != "null" {
+        if ht_json_bool(raw, "enabled") is .Some(v) { enabled = v }
+        if json_opt_u64_field(raw, "reserveTokens") is .Some(v) { reserve = v }
+        if json_opt_u64_field(raw, "keepRecentTokens") is .Some(v) { keep_recent = v }
+        if json_opt_u64_field(raw, "backgroundTokens") is .Some(v) { background = v }
+        if roam_raw(raw, "modelOverrides") is .Some(ov_map) {
+            if roam_raw(ov_map, model_key) is .Some(ov) {
+                if ht_json_bool(ov, "enabled") is .Some(v) { enabled = v }
+                if json_opt_u64_field(ov, "reserveTokens") is .Some(v) { reserve = v }
+                if json_opt_u64_field(ov, "keepRecentTokens") is .Some(v) { keep_recent = v }
+                if json_opt_u64_field(ov, "backgroundTokens") is .Some(v) { background = v }
+            }
+        }
+    }
+    let resolved = marrow.cyto_runtime.ResolvedCompactionSettings {
+        enabled,
+        keep_recent_tokens: keep_recent,
+        reserve_tokens: reserve,
+        background_tokens: background,
+    }
+    let json = "{\"enabled\":$enabled,\"reserveTokens\":$reserve,\"keepRecentTokens\":$keep_recent,\"backgroundTokens\":$background}"
+    (resolved, json)
+}
+
+priv fn estimate_live_context_tokens(system: marrow.mito_ai.SystemMessage, history: [marrow.mito_ai.Message]) -> u64 {
+    let chars: u64 = 0u64
+    for s in system.sections { chars += s.text.len() }
+    for m in history {
+        match m {
+            .User { msg } => {
+                for b in msg.content {
+                    match b {
+                        .Text { text } => chars += text.len()
+                        .Thinking { thinking, .. } => chars += thinking.len()
+                        .Image { .. } => chars += 4000u64
+                        .ToolCall { arguments_json, .. } => chars += arguments_json.len()
+                    }
+                }
+            }
+            .Assistant { msg } => {
+                for b in msg.content {
+                    match b {
+                        .Text { text } => chars += text.len()
+                        .Thinking { thinking, .. } => chars += thinking.len()
+                        .Image { .. } => chars += 4000u64
+                        .ToolCall { arguments_json, .. } => chars += arguments_json.len()
+                    }
+                }
+            }
+            .ToolResult { msg } => {
+                for b in msg.content {
+                    match b {
+                        .Text { text } => chars += text.len()
+                        .Thinking { thinking, .. } => chars += thinking.len()
+                        .Image { .. } => chars += 4000u64
+                        .ToolCall { arguments_json, .. } => chars += arguments_json.len()
+                    }
+                }
+            }
+        }
+    }
+    (chars + 3u64) / 4u64
+}
+
+priv fn is_live_context_overflow(err_msg: str) -> bool {
+    if marrow.cyto_runtime.is_overflow_error("error", err_msg) { return true }
+    let low = std.text.ascii_lower_str(err_msg)
+    low.contains("exceeds the context")
+        || low.contains("request_too_large")
+        || low.contains("request too large")
+        || low.contains("input is too long")
+        || low.contains("too many tokens")
+        || low.contains("context window")
+}
+
+priv fn perform_live_compaction(
+    mut h: marrow.cyto_runtime.DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    keep_recent_tokens: u64,
+    force_shrink: bool,
+    now_ms: i64,
+) -> bool needs { marrow.cyto_store.DurableStore } {
+    let .Ok(entries) = try h.session.list_entries(conv_id) else { return false }
+    if entries.len() < 2u64 { return false }
+    let items: Vec<marrow.cyto_runtime.CompactionCandidateInput> = []
+    let latest_reset_seq = marrow.cyto_core.CommitSeq.new(0u64)
+    let latest_marker_idx: Option<u64> = .None
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind == "reset" || e.kind == "pi.reset" {
+            if e.commit_seq.raw > latest_reset_seq.raw { latest_reset_seq = e.commit_seq }
+            latest_marker_idx = .Some(i)
+        } else if e.kind == "compaction_summary" {
+            latest_marker_idx = .Some(i)
+        }
+        let is_err = e.kind == "assistant_message" && (json_opt_str_field(e.payload_json, "stopReason") == .Some("error")
+            || json_opt_str_field(e.payload_json, "stopReason") == .Some("aborted"))
+        items.push(marrow.cyto_runtime.CompactionCandidateInput {
+            entry: e.clone(),
+            omitted: false,
+            is_error_or_aborted: is_err,
+        })
+    }
+    let cut_opt = marrow.cyto_runtime.compute_compaction_cut_ex(items.clone(), keep_recent_tokens)
+    if cut_opt.is_none() && (force_shrink || keep_recent_tokens > 0u64) {
+        cut_opt = marrow.cyto_runtime.compute_compaction_cut_ex(items.clone(), 0u64)
+    }
+    let .Some(cut_id) = cut_opt else { return false }
+    let start_idx = match latest_marker_idx { .Some(mi) => mi, .None => 0u64 }
+    let prefix: Vec<marrow.cyto_core.EntryRecord> = []
+    for i in start_idx..entries.len() {
+        if entries[i].id.raw < cut_id.raw {
+            prefix.push(entries[i].clone())
+        }
+    }
+    if prefix.is_empty() { return false }
+    let serialized = marrow.cyto_runtime.serialize_compaction_transcript(prefix, 512u64)
+    let summary = if serialized.len() > 2048u64 {
+        let cut_at = serialized.floor_char_boundary(2048u64)
+        "Compacted prior conversation context:\n${serialized[0u64..cut_at]}\n[...]"
+    } else if serialized.trim().is_empty() {
+        "Prior conversation history was compacted."
+    } else {
+        "Compacted prior conversation context:\n$serialized"
+    }
+    let outcome = try h.commit_compaction_checkpoint(conv_id, cut_id, summary, keep_recent_tokens, latest_reset_seq, now_ms)
+    outcome is .Ok(.Committed { .. })
+}
+
 priv fn execute_generation(
     req: ChatSendRequest, agent_cfg: AgentRuntimeConfig, cwd: str,
     mut h: marrow.cyto_runtime.DurableHarness, gen_task_id: marrow.cyto_core.TaskId,
@@ -1648,6 +1802,9 @@ priv fn execute_generation(
         }
         let recover_boundary = req.resume_task_id.is_some()
         let round_ts_ms = 0i64
+        let overflow_compactions: u32 = 0u32
+        let conv_key_for_cfg = if req.subagent is .Some(sa) { sa.conversation.clone() } else { "1" }
+        let model_key_for_cfg = "${model.provider}/${model.id}"
         loop () {
             for ti in 0..pending_calls.len() {
                 let tc = pending_calls[ti].clone()
@@ -1780,6 +1937,34 @@ priv fn execute_generation(
                     })
                 }
             }
+            let (comp_cfg, comp_json) = load_effective_compaction_config(req.mailbox_path, req.place_id, conv_key_for_cfg, model_key_for_cfg)
+            let est_tokens = estimate_live_context_tokens(req_system, history.view_of())
+            let thresh = marrow.cyto_runtime.evaluate_compaction_threshold(comp_cfg, model.context_window, est_tokens, false)
+            if thresh != .NoCompaction {
+                let comp_now = std.sys.Clock.wall().ns / 1_000_000
+                if perform_live_compaction(mut h, conv_id, comp_cfg.keep_recent_tokens, false, comp_now) {
+                    if (try provider_entries(h, conv_id)) is .Ok(rows) {
+                        history = build_history_messages(rows.view_of())
+                        if !rows.is_empty() { last_entry = rows[rows.len() - 1u64].id }
+                    }
+                }
+            }
+            if req.web_session && req.mailbox_path is .Some(dbg_db_path) {
+                let sys_entries: Vec<u64> = if last_entry > 0u64 { [last_entry] } else { [] }
+                let snap_now = std.sys.Clock.wall().ns / 1_000_000
+                web_debug_save_snapshot(
+                    dbg_db_path,
+                    req.place_id,
+                    conv_key_for_cfg,
+                    req_system,
+                    tools.view_of(),
+                    agent_cfg.instructions_text,
+                    comp_json,
+                    max_turns_limit,
+                    sys_entries.view_of(),
+                    snap_now,
+                )
+            }
             let endpoint = marrow.sys.user_endpoint_stream_config(agent_cfg.base_url)
             let stream_req = marrow.mito_ai.StreamRequest {
                 model: model.clone(),
@@ -1815,13 +2000,27 @@ priv fn execute_generation(
             let drained = std.sync.Channel.into_vec(move ai_ch)
 
             if stream_res is .Err(err) {
+                let err_body = marrow.mito_ai.format_ai_error_body(err)
+                let is_ovf = is_live_context_overflow(err_body)
+                if is_ovf && overflow_compactions < 2u32 && !(abort_flag.with { a => a.load(.Acquire) }) {
+                    let comp_now = std.sys.Clock.wall().ns / 1_000_000
+                    let keep_on_ovf = if overflow_compactions == 0u32 { comp_cfg.keep_recent_tokens } else { 0u64 }
+                    if perform_live_compaction(mut h, conv_id, keep_on_ovf, true, comp_now) {
+                        overflow_compactions += 1u32
+                        if (try provider_entries(h, conv_id)) is .Ok(rows) {
+                            history = build_history_messages(rows.view_of())
+                            if !rows.is_empty() { last_entry = rows[rows.len() - 1u64].id }
+                        }
+                        continue()
+                    }
+                }
                 let retryable = match err {
                     .Network { .. } => true
                     .HttpStatus { status, .. } => marrow.mito_ai.is_retryable_http_status(status)
                     _ => false
                 }
                 if retryable && !(abort_flag.with { a => a.load(.Acquire) }) {
-                    match try retry_generation(mut h, gen_task_id, marrow.mito_ai.format_ai_error_body(err), watch, on_change, obs_state, abort_flag) {
+                    match try retry_generation(mut h, gen_task_id, err_body, watch, on_change, obs_state, abort_flag) {
                         .Ok(true) => continue()
                         .Ok(false) => ()
                         .Err(e) => fail .Runtime { err: e.clone() }
