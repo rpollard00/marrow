@@ -1,0 +1,203 @@
+namespace marrow.mito
+
+priv layer CheckLocalDeadline: marrow.mito_tools.ToolExecutor {
+    fn execute(_name: str, _args: str, _cwd: str, timeout_ms: u64) -> marrow.mito_tools.ToolOutcome {
+        marrow.mito_tools.ToolOutcome { content: [.Text { text: "$timeout_ms" }], is_error: false }
+    }
+}
+
+test "local tool dispatch leaves the bash and search deadlines unset" {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { std.sys.Host, marrow.sys.PiSysFfi, marrow.mito_ai.CancelAbortSignal(cancel),
+        NoopExtendedTools, CheckLocalDeadline, LiveToolRunner(".", cancel) } {
+        for name in ["bash", "grep", "find"] {
+            assert tool_result_text(marrow.mito_core.ToolRunner.execute(name, "{}")) == "0"
+        }
+    }
+}
+
+test "Code Mode allows ten thousand output tokens and only explicit deadlines" {
+    let opts = CodemodeSessionOptions {}
+    assert opts.max_output_tokens == 10_000u64
+    assert opts.timeout_ms == 0u64
+    release_codemode_session_options(move opts)
+    assert classifier_timeout_ms(0u64, 1u64, .None) == .None
+    assert classifier_timeout_ms(91_000_000_000u64, 1_000_000_000u64, .None) == .Some(90_000u64)
+    assert classifier_timeout_ms(91_000_000_000u64, 1_000_000_000u64, .Some(45_000u64)) == .Some(45_000u64)
+    assert classifier_timeout_ms(1u64, 2u64, .None) == .Some(0u64)
+}
+
+test "native subagent waits for completion unless cancelled or given an explicit deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        let td = std.r#test.TempDir.with_prefix("sawait")?
+        defer { let _ = (try td.close()).ok() }
+        let root = td.path()
+        std.sys.Fs.make_dir_all("$root/agents")?
+        std.sys.write_text("$root/agents/scout.md", "---\nname: scout\ndescription: Scout\n---\n")?
+        let child = "$root/child"
+        std.sys.write_text(child, "#!/bin/sh\nsleep 0.05\necho '{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"finished\"}]}'\n")?
+        let chmod = std.sys.command("chmod")
+        chmod.args = ["755", child.clone()]
+        let _ = std.sys.Process.run_status(chmod)?
+        let cfg = marrow.mito_extensions.SubagentRunConfig {
+            session_cwd: root.clone(), agent_dir: root.clone(), child_program: child.clone(),
+        }
+        let args = r#"{"agent":"scout","task":"inspect","agentScope":"user"}"#
+        let active = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move active)
+        let done = dispatch_native_subagent(args, cfg, active)
+        assert !done.is_error && tool_result_text(done).contains("finished")
+        std.sys.write_text(child, "#!/bin/sh\ntrap 'echo yes >terminated; exit 0' TERM\necho yes >started\nsleep 3\n")?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let aborted = scope {
+            let trigger = fork {
+                let until = std.sys.Clock.now() + 2_000_000_000u64
+                while std.sys.Clock.now() < until && !((try std.sys.Fs.exists("$root/started")).ok() ?? false) {
+                    let _ = cancel.token().wait_timeout(5_000_000u64)
+                }
+                cancel.cancel()
+            }
+            let result = dispatch_native_subagent(args, cfg, cancel)
+            let _ = std.tasks.Task.join(move trigger)
+            result
+        }
+        assert aborted.is_error && std.sys.Fs.exists("$root/terminated")?
+        std.sys.Fs.remove("$root/terminated")?
+        let timed = dispatch_native_subagent(args, cfg, active, 100u64)
+        assert timed.is_error && std.sys.Fs.exists("$root/terminated")?
+    }
+}
+
+priv fn check_codemode_abort(code: str, cancel: std.tasks.CancelSource) -> ()
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.tasks.Tasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTlsFfi, marrow.mito_codemode.QjsFfi, marrow.cyto_sqlite.SqlSys
+    }
+    fails { std.sys.IoError, marrow.mito_codemode.CodemodeError, marrow.mito_threads.ThreadError }
+{
+    let tmp = std.r#test.TempDir.with_prefix("cmabort")?
+    defer { let _ = (try tmp.close()).ok() }
+    let cwd = tmp.path()
+    let runner = std.sync.Shared.new_mutex(CodemodeRunner.new([session_codemode_tool_def()], [], true)?)
+    defer std.sync.Shared.release_mutex(move runner)
+    let orch = open_shared_thread_orchestrator(std.path.join(cwd, "threads.db"), "local")?
+    defer close_shared_thread_orchestrator(move orch)
+    let hub = std.sync.Shared.new_mutex(McpHub.empty())
+    defer close_shared_mcp_hub(move hub)
+    let hosts = std.sync.Shared.new_mutex(Vec.new_linear<marrow.mito_extensions.ExtensionHost>())
+    defer close_shared_ext_host(move hosts)
+    provide {
+        marrow.mito_tools.LocalToolExecutor(),
+        GuardedFullExtendedTools(PluginConfig { codemode: true }, orch, hub, runner, hosts,
+            cwd, 0u64, .Some(["codemode", "bash"]), .None, [], false, "{}", .None)
+    } {
+        let pre_aborted = cancel.is_cancelled()
+        let start = std.sys.Clock.now()
+        let outcome = scope {
+            let trigger = fork {
+                while !cancel.is_cancelled() && std.sys.Clock.now() - start < 2_000_000_000u64 {
+                    if (try std.sys.Fs.exists("$cwd/started")).ok() ?? false { break }
+                    let _ = cancel.token().wait_timeout(5_000_000u64)
+                }
+                cancel.cancel()
+            }
+            let result = ExtendedToolDispatch.try_execute_with_cancel("codemode", "{\"code\":${std.json.encode(code)}}", cancel)
+            let _ = std.tasks.Task.join(move trigger)
+            result
+        }
+        let .Some(result) = outcome else { assert false; return }
+        assert std.sys.Clock.now() - start < 3_000_000_000u64
+        assert std.sys.Fs.exists("$cwd/started")? == !pre_aborted
+        assert result.is_error
+        assert tool_result_text(result).contains("Script aborted")
+        assert !tool_result_text(result).contains("CAUGHT:")
+        assert ExtendedToolDispatch.pending_store_writes().is_empty()
+    }
+}
+
+test "Code Mode uncatchable abort before startup skips script and host calls" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTlsFfi,
+        marrow.mito_codemode.QjsFfi, marrow.cyto_sqlite.SqlSys
+    } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        cancel.cancel()
+        check_codemode_abort(r#"store("key", 1); await tools.bash({command: "touch started"}); return "ran";"#, cancel)?
+    }
+}
+
+test "Code Mode uncatchable abort interrupts a running bash call" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTlsFfi,
+        marrow.mito_codemode.QjsFfi, marrow.cyto_sqlite.SqlSys
+    } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        check_codemode_abort(r#"
+            store("key", 1);
+            try { await tools.bash({command: "touch started; sleep 30"}); }
+            catch (e) { return "CAUGHT:" + e; }
+        "#, cancel)?
+    }
+}
+
+test "Code Mode uncatchable abort interrupts QuickJS without a host call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.mito_codemode.QjsFfi, NoopCodemodeSessionHooks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        // Bound the regression even if the interrupt watcher stops working.
+        let opts = CodemodeSessionOptions { cancel: .Some(cancel.token()), timeout_ms: 5_000u64 }
+        let start = std.sys.Clock.now()
+        let result = scope {
+            let trigger = fork {
+                let _ = cancel.token().wait_timeout(50_000_000u64)
+                cancel.cancel()
+            }
+            let res = execute_session_codemode("store('key', 1); while (true) await null", move opts) { _, _ =>
+                CodemodeToolOutcome { content: [], is_error: true }
+            }
+            let _ = std.tasks.Task.join(move trigger)
+            res
+        }
+        assert std.sys.Clock.now() - start < 3_000_000_000u64
+        assert result.is_error && result.body_text == "Script aborted"
+        assert result.writes_json.is_empty()
+    }
+}
+
+priv layer AbortOnFirstMcpCall(cancel: std.tasks.CancelSource, extra_call: std.sync.Shared<std.sync.Atomic<bool>>): HostMcpToolCaller {
+    fn call_mcp(_name: str, _args: str) -> CodemodeToolOutcome {
+        if cancel.is_cancelled() { extra_call.with { flag => flag.store(true, .Release) } }
+        cancel.cancel()
+        CodemodeToolOutcome { content: [] }
+    }
+}
+
+test "Code Mode uncatchable abort stops the remaining MCP and local calls in a batch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.mito_codemode.QjsFfi, NoopCodemodeSessionHooks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let opts = CodemodeSessionOptions {
+            cancel: .Some(cancel.token()),
+            tools: [
+                marrow.mito_codemode.SandboxToolDef { name: "mcp__docs__ping", description: "ping" },
+                marrow.mito_codemode.SandboxToolDef { name: "echo", description: "echo" },
+            ],
+        }
+        let code = "store('key', 1); await Promise.all([tools.mcp__docs__ping({}), tools.mcp__docs__ping({}), tools.echo({})]);"
+        let extra_call = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move extra_call)
+        let result = provide { AbortOnFirstMcpCall(cancel, extra_call) } {
+            execute_session_codemode_with_host_mcp(code, move opts) { _, _ =>
+                extra_call.with { flag => flag.store(true, .Release) }
+                CodemodeToolOutcome { content: [] }
+            }
+        }
+        assert cancel.is_cancelled() && !(extra_call.with { flag => flag.load(.Acquire) })
+        assert result.is_error && result.body_text == "Script aborted"
+        assert result.writes_json.is_empty()
+    }
+}

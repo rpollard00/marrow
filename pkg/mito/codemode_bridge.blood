@@ -45,7 +45,7 @@ pub fn codemode_tool_def() -> marrow.mito_ai.ToolDef {
     marrow.mito_ai.ToolDef {
         name: CODEMODE_UPSTREAM_NAME,
         description: "Execute JavaScript in a sandboxed QuickJS-NG runtime with tools.* (read, write, edit, bash, grep, find, ls, mcp__<server>__<tool>), api(query), describeNamespace(ns), and hostCall(ns, fn, args).",
-        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript code to execute in the sandbox. May call tools.<name>(args), tools.mcp__<server>__<tool>(args), api(query), describeNamespace(ns), and hostCall(ns, fn, args).\"},\"timeoutMs\":{\"type\":\"integer\",\"description\":\"Optional execution timeout in milliseconds (default 5000)\"}},\"required\":[\"code\"]}",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript code to execute in the sandbox. May call tools.<name>(args), tools.mcp__<server>__<tool>(args), api(query), describeNamespace(ns), and hostCall(ns, fn, args).\"},\"timeoutMs\":{\"type\":\"integer\",\"description\":\"Optional execution timeout in milliseconds\"}},\"required\":[\"code\"]}",
     }
 }
 
@@ -378,12 +378,17 @@ pub shareable service ExtendedToolDispatch {
     fn local_options() -> (marrow.mito_tools.ProcessImageOptions, Option<(str, str)>) {
         (marrow.mito_tools.ProcessImageOptions {}, .None)
     }
-    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult>
+    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult> {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        ExtendedToolDispatch.try_execute_with_cancel(name, args_json, cancel)
+    }
+    fn try_execute_with_cancel(name: str, args_json: str, cancel: std.tasks.CancelSource) -> Option<marrow.mito_core.ToolDispatchResult>
 }
 
 /// Default no-op `ExtendedToolDispatch` (built-in local tools only).
 pub layer NoopExtendedTools: ExtendedToolDispatch {
-    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult> {
+    fn try_execute_with_cancel(name: str, args_json: str, _cancel: std.tasks.CancelSource) -> Option<marrow.mito_core.ToolDispatchResult> {
         let _ = name
         let _ = args_json
         .None
@@ -394,7 +399,7 @@ pub layer NoopExtendedTools: ExtendedToolDispatch {
 pub layer StdioMcpExtendedTools(mcp_hub: std.sync.Shared<std.sync.Mutex<McpHub>>): ExtendedToolDispatch
     needs { std.sys.Clock, std.sys.Fs }
 {
-    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult> {
+    fn try_execute_with_cancel(name: str, args_json: str, _cancel: std.tasks.CancelSource) -> Option<marrow.mito_core.ToolDispatchResult> {
         if parse_mcp_tool_name(name) is .Some((server, tool)) {
             return mcp_hub.with_mutex { mut h =>
                 h.call_stdio_tool(server, tool, args_json)
@@ -412,7 +417,7 @@ pub layer CodemodeExtendedTools(
 ): ExtendedToolDispatch
     needs { marrow.mito_codemode.QjsFfi, std.sys.Random, marrow.mito_tools.ToolExecutor }
 {
-    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult> {
+    fn try_execute_with_cancel(name: str, args_json: str, _cancel: std.tasks.CancelSource) -> Option<marrow.mito_core.ToolDispatchResult> {
         if is_codemode_tool_name(name) {
             provide { LocalCodemodeHostHandler(cwd, timeout_ms) } {
                 return .Some(run_codemode_args_named(name, runner, args_json))
@@ -442,7 +447,7 @@ pub layer FullExtendedTools(
         std.sys.Poll
     }
 {
-    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult> {
+    fn try_execute_with_cancel(name: str, args_json: str, _cancel: std.tasks.CancelSource) -> Option<marrow.mito_core.ToolDispatchResult> {
         if is_codemode_tool_name(name) {
             provide { FullCodemodeHostHandler(cwd, timeout_ms, mcp_hub) } {
                 return .Some(run_codemode_args_named(name, runner, args_json))
@@ -1275,19 +1280,34 @@ priv fn codemode_classifier_http_error(err: http.ClientError) -> marrow.mito_ai.
     }
 }
 
-priv fn post_codemode_classifier(url: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64)
+// None means no total deadline. Some(0) means the script has already expired.
+priv fn classifier_timeout_ms(deadline_ns: u64, now_ns: u64, provider_ms: Option<u64>) -> Option<u64> {
+    if deadline_ns == 0u64 { return provider_ms }
+    if now_ns >= deadline_ns { return .Some(0u64) }
+    let remaining = (deadline_ns - now_ns - 1u64) / 1_000_000u64 + 1u64
+    .Some(std.num.min(remaining, provider_ms ?? remaining))
+}
+
+priv fn post_codemode_classifier(
+    url: str, headers: Vec<(str, str)>, body: str, timeout: Option<u64>, cancel: std.tasks.CancelSource
+)
     -> marrow.mito_ai.ClassifierPostOutcome
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks }
 {
+    let token = cancel.token()
+    if token.is_cancelled() { return .Cancelled }
+    if timeout == .Some(0u64) { return .Timeout }
     let request = http.ClientRequest.post(url).with_text_body(body).with_timeout(http.ClientTimeout {
-        total_ms: timeout_ms,
+        // A classifier can spend its whole budget producing the first byte.
+        // Keep the transport connect policy and let the attempt bound the response.
+        headers_ms: 0u64, idle_ms: 0u64, total_ms: timeout ?? 0u64,
     })
     for (name, value) in marrow.mito_ai.merge_headers([("Content-Type", "application/json")], headers) {
         request = (try request.with_header(name, value)).ok()
             ?? return .Network { detail: "Invalid classifier request header: $name" }
     }
     let config = marrow.sys.user_endpoint_stream_config(url)
-    let stream = match try http.HttpStream.open(request, config) {
+    let stream = match try http.HttpStream.open_with_cancel(request, config, token) {
         .Ok(stream) => move stream
         .Err(err) => return codemode_classifier_http_error(err)
     }
@@ -1297,14 +1317,14 @@ priv fn post_codemode_classifier(url: str, headers: Vec<(str, str)>, body: str, 
     for name in ["retry-after", "retry-after-ms"] {
         if stream.header(name) is .Some(value) { response_headers.push((name.clone(), value)) }
     }
-    match try stream.read_all_text() {
+    match try stream.read_all_text_with_cancel(token) {
         .Ok(text) => .Response { status, body: text, headers: response_headers }
         .Err(err) => codemode_classifier_http_error(err)
     }
 }
 
-pub layer LiveCodemodeModelHooks(tool_timeout_ms: u64): CodemodeSessionHooks
-    needs { marrow.sys.OpenSslTlsFfi, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns }
+pub layer LiveCodemodeModelHooks(deadline_ns: u64, cancel: std.tasks.CancelSource): CodemodeSessionHooks
+    needs { marrow.sys.OpenSslTlsFfi, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.tasks.Tasks }
 {
     fn on_classify(
         model: marrow.mito_ai.ClassifierModel,
@@ -1312,12 +1332,12 @@ pub layer LiveCodemodeModelHooks(tool_timeout_ms: u64): CodemodeSessionHooks
         opts: marrow.mito_ai.ClassifierCallOptions
     ) -> marrow.mito_ai.ClassifierResult {
         if model.api == "typesafe-system-one" {
-            let timeout_ms = std.num.min(tool_timeout_ms, 30_000u64)
             let call = opts.clone()
-            call.timeout_ms = .Some(timeout_ms)
+            call.timeout_ms = classifier_timeout_ms(deadline_ns, std.sys.Clock.now(), opts.timeout_ms)
             return provide { marrow.sys.OpenSslTls, http.DnsLookup } {
                 marrow.mito_ai.classify_system_one_with(model, ctx, opts.api_key ?? "", call, { url, headers, body, _attempt =>
-                    post_codemode_classifier(url, headers, body, timeout_ms)
+                    let timeout = classifier_timeout_ms(deadline_ns, std.sys.Clock.now(), opts.timeout_ms)
+                    post_codemode_classifier(url, headers, body, timeout, cancel)
                 })
             }
         }
@@ -2024,14 +2044,15 @@ priv fn dispatch_models_global_call(
 
 /// Options for executing a session-owned codemode script against real QuickJS-NG.
 pub struct CodemodeSessionOptions {
+    pub cancel: Option<std.tasks.CancelToken> = .None
     pub tool_call_id: str = "cm-1"
     pub tools: Vec<marrow.mito_codemode.SandboxToolDef> = []
     pub discovery: Option<marrow.mito_codemode.DiscoveryCatalog> = .None
     pub pending_namespaces: Vec<str> = []
     pub store_json: str = "{}"
     pub image_dir: str = "/tmp"
-    pub max_output_tokens: u64 = 2_000u64
-    pub timeout_ms: u64 = 5_000u64
+    pub max_output_tokens: u64 = 10_000u64
+    pub timeout_ms: u64 = 0u64
     pub max_mem_bytes: u64 = marrow.mito_codemode.QJS_DEFAULT_MEMORY_BYTES
     pub enable_models: bool = false
     pub models_state: Option<std.sync.Shared<std.sync.Mutex<CodemodeModelsState>>> = .None
@@ -2209,6 +2230,22 @@ priv fn finalize_codemode_tool_call(
     }
 }
 
+priv fn CodemodeSessionOptions.is_cancelled(opts: CodemodeSessionOptions) -> bool needs { std.tasks.Tasks } {
+    opts.cancel is .Some(token) && token.is_cancelled()
+}
+
+priv fn codemode_session_error(message: str) -> CodemodeSessionResult {
+    CodemodeSessionResult {
+        is_error: true,
+        content: [.Text { text: message.clone() }],
+        calls: [],
+        usage: .None,
+        writes_json: "",
+        full_output_path: .None,
+        body_text: message.clone(),
+    }
+}
+
 priv fn execute_session_codemode_core(
     code: str,
     opts: CodemodeSessionOptions,
@@ -2225,19 +2262,10 @@ priv fn execute_session_codemode_core(
         std.tasks.Tasks
     }
 {
+    if opts.is_cancelled() { return codemode_session_error("Script aborted") }
     let header_opts = match parse_codemode_options_header(code) {
         .Ok(h) => h
-        .Err(msg) => {
-            return CodemodeSessionResult {
-                is_error: true,
-                content: [.Text { text: msg.clone() }],
-                calls: [],
-                usage: .None,
-                writes_json: "",
-                full_output_path: .None,
-                body_text: msg,
-            }
-        }
+        .Err(msg) => return codemode_session_error(msg)
     }
     let timeout_ms = header_opts.timeout_ms ?? opts.timeout_ms
     let max_output_tokens = header_opts.max_output_tokens ?? opts.max_output_tokens
@@ -2257,24 +2285,14 @@ priv fn execute_session_codemode_core(
     let session = match try marrow.mito_codemode.QjsSession.create(
         opts.max_mem_bytes,
         marrow.mito_codemode.QJS_DEFAULT_STACK_BYTES,
-        timeout_ms,
+        // QuickJS maps zero to its five-second default and MAX to no deadline.
+        if timeout_ms == 0u64 { std.u64.MAX } else { timeout_ms },
         1u32,
         1_700_000_000_000,
         false
     ) {
         .Ok(s) => s
-        .Err(err) => {
-            let msg = "Failed to start QuickJS session: $err"
-            return CodemodeSessionResult {
-                is_error: true,
-                content: [.Text { text: msg.clone() }],
-                calls: [],
-                usage: .None,
-                writes_json: "",
-                full_output_path: .None,
-                body_text: msg,
-            }
-        }
+        .Err(err) => return codemode_session_error("Failed to start QuickJS session: $err")
     }
     defer marrow.mito_codemode.QjsSession.close(move session)
 
@@ -2301,20 +2319,49 @@ priv fn execute_session_codemode_core(
         init_store
     )).ok()
 
+    let .Some(token) = opts.cancel else {
+        return run_codemode_session(session, started_ns, max_output_tokens, code, opts, route_mcp_on_host, tool_handler)
+    }
+    // QuickJS may spend the whole turn inside start or settle. Keep the interrupt
+    // watcher scoped to the session and join it before the deferred close.
+    let interrupt = session.cancel_handle()
+    let finished = std.sync.WaitFlag.new()
+    defer finished.close()
+    scope {
+        let watcher = fork {
+            while !token.is_cancelled() && !finished.wait_timeout(5_000_000u64) {}
+            if token.is_cancelled() { interrupt.cancel() }
+        }
+        let result = run_codemode_session(session, started_ns, max_output_tokens, code, opts, route_mcp_on_host, tool_handler)
+        finished.notify_all()
+        let _ = std.tasks.Task.join_ok(move watcher)
+        if token.is_cancelled() { codemode_session_error("Script aborted") } else { result }
+    }
+}
+
+priv fn run_codemode_session(
+    session: marrow.mito_codemode.QjsSession,
+    started_ns: u64,
+    max_output_tokens: u64,
+    code: str,
+    opts: CodemodeSessionOptions,
+    route_mcp_on_host: bool,
+    tool_handler: (str, str) -> CodemodeToolOutcome
+) -> CodemodeSessionResult
+    needs {
+        marrow.mito_codemode.QjsFfi,
+        CodemodeSessionHooks,
+        HostMcpToolCaller,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks
+    }
+{
+    if opts.is_cancelled() { return codemode_session_error("Script aborted") }
     let status = match try session.start(code) {
         .Ok(st) => st
-        .Err(err) => {
-            let msg = "Script error: $err"
-            return CodemodeSessionResult {
-                is_error: true,
-                content: [.Text { text: msg.clone() }],
-                calls: [],
-                usage: .None,
-                writes_json: "",
-                full_output_path: .None,
-                body_text: msg,
-            }
-        }
+        .Err(err) => return codemode_session_error("Script error: $err")
     }
 
     let calls: Vec<CodemodeNestedCall> = []
@@ -2322,6 +2369,7 @@ priv fn execute_session_codemode_core(
     let call_seq: u64 = 0u64
 
     while status == .HostCallNeeded {
+        if opts.is_cancelled() { return codemode_session_error("Script aborted") }
         let batch: Vec<marrow.mito_codemode.PendingRequest> = []
         loop {
             match (try session.pop_pending()).ok() ?? .None {
@@ -2356,6 +2404,7 @@ priv fn execute_session_codemode_core(
         // Dispatch HTTP/stdio MCP calls directly on the host loop thread so non-shareable
         // capabilities (http.Tls, http.HostLookup) never cross parallel task boundaries.
         for hi in host_items {
+            if opts.is_cancelled() { return codemode_session_error("Script aborted") }
             let h_cid = hi.0.clone()
             let h_call_id = hi.1
             let h_name = hi.2.clone()
@@ -2384,6 +2433,7 @@ priv fn execute_session_codemode_core(
                 calls.push(cr)
             }
             total_usage = add_usage_opt(total_usage, done.usage)
+            if opts.is_cancelled() { return codemode_session_error("Script aborted") }
             let settle_res = if done.is_undefined {
                 try session.settle_ex(done.call_id, true, marrow.mito_codemode.QJS_SETTLE_UNDEFINED, "", "", 0)
             } else if done.ok {
@@ -2397,6 +2447,7 @@ priv fn execute_session_codemode_core(
             }
         }
 
+        if opts.is_cancelled() { return codemode_session_error("Script aborted") }
         if fork_items.is_empty() {
             continue
         }
@@ -2414,10 +2465,13 @@ priv fn execute_session_codemode_core(
 
         scope {
             for _ in 0..expected {
+                if opts.is_cancelled() { break }
                 let task = fork {
                     let tx = done_ch.sink()
                     let req_pair_res = req_ch.try_recv()
-                    if req_pair_res is .Ok((cid_str, req)) {
+                    if opts.is_cancelled() {
+                        std.sync.Channel.close(done_ch)
+                    } else if req_pair_res is .Ok((cid_str, req)) {
                     match req {
                         .HostCall { call_id, ns, fn_name, args_json } => {
                             let resolved_name = if ns.is_empty() { fn_name.clone() } else { "${ns}__${fn_name}" }
@@ -2585,7 +2639,7 @@ priv fn execute_session_codemode_core(
             }
 
             let received: u64 = 0u64
-            while received < expected {
+            while received < expected && !opts.is_cancelled() {
                 match try done_ch.recv() {
                     .Ok(done) => {
                         received = received + 1u64
@@ -2593,6 +2647,7 @@ priv fn execute_session_codemode_core(
                             calls.push(cr)
                         }
                         total_usage = add_usage_opt(total_usage, done.usage)
+                        if opts.is_cancelled() { break }
                         let settle_res = if done.is_undefined {
                             try session.settle_ex(done.call_id, true, marrow.mito_codemode.QJS_SETTLE_UNDEFINED, "", "", 0)
                         } else if done.ok {
@@ -2618,6 +2673,7 @@ priv fn execute_session_codemode_core(
         std.sync.Channel.release(move req_ch)
     }
 
+    if opts.is_cancelled() { return codemode_session_error("Script aborted") }
     let elapsed_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
     let is_ok = status == .Ok
     let items_json = session.output_items_json()
@@ -2690,6 +2746,7 @@ priv fn execute_session_codemode_core(
         }
     }
     let body_text = marrow.mito_ai.join_strs(body_parts, "\n")
+    if opts.is_cancelled() { return codemode_session_error("Script aborted") }
     let updated_store: Option<marrow.mito_core.SessionStore> = .None
     if opts.session_store is .Some(ss) {
         let ss_mut = ss.clone()
