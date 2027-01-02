@@ -44,7 +44,60 @@ if (scripts.length !== 41) throw new Error("Expected 40 web facets and Labs, got
 const published = new PublishedScripts(prefix, base.hash);
 published.publish(scripts);
 const set = published.set;
+const LOGO_SYMBOL_LIGHT: Record<string, string> = {
+  "1": "#7a0d1e",
+  "2": "#b8152e",
+  "3": "#dc1f3a",
+  "4": "#f05a72",
+};
+
+const LOGO_SYMBOL_DARK: Record<string, string> = {
+  "1": "#9e1429",
+  "2": "#dc1f3a",
+  "3": "#ff4d63",
+  "4": "#ff9aab",
+};
+
+function rethemeLogoTokens(css: string): string {
+  const lines = css.split("\n");
+  const stack: string[] = [];
+  let pending = "";
+  let replaced = 0;
+  const out = lines.map(line => {
+    const trimmed = line.trim();
+    const match = trimmed.match(/^--semantic-color-logo-symbol-([1-4]):\s*[^;]+;$/);
+    if (match) {
+      const idx = match[1]!;
+      const isDark = stack.some(sel => sel.includes("prefers-color-scheme: dark") || sel.includes('data-color-scheme="dark"'));
+      const value = (isDark ? LOGO_SYMBOL_DARK : LOGO_SYMBOL_LIGHT)[idx]!;
+      replaced += 1;
+      return line.replace(/:\s*[^;]+;/, `: ${value};`);
+    }
+    const openIdx = line.indexOf("{");
+    if (openIdx !== -1) {
+      const header = (pending + " " + line.slice(0, openIdx)).trim();
+      stack.push(header);
+      pending = "";
+      if (line.includes("}")) stack.pop();
+    } else if (trimmed.includes("}")) {
+      stack.pop();
+      pending = "";
+    } else if (trimmed && !trimmed.startsWith("/*") && !trimmed.startsWith("*") && !trimmed.startsWith("--")) {
+      pending = (pending + " " + trimmed).trim();
+    }
+    return line;
+  });
+  if (replaced !== 12) {
+    throw new Error(`Expected 12 --semantic-color-logo-symbol-* declarations in tokens.css, replaced ${replaced}`);
+  }
+  return out.join("\n");
+}
+
 const files = new Map([...base.files, ...await pageAssets()]);
+const tokensFile = files.get("/tokens.css");
+if (!tokensFile) throw new Error("Missing /tokens.css in page assets");
+const rethemedTokens = rethemeLogoTokens(new TextDecoder().decode(tokensFile.bytes));
+files.set("/tokens.css", { ...tokensFile, bytes: new TextEncoder().encode(rethemedTokens) });
 for (const path of [set.combined, ...set.plugins.flatMap(p => p.css ? [p.url, p.css] : [p.url]),
   ...scripts.flatMap(s => s.built.assets.map(a => prefix + "assets/" + a.name))]) {
   files.set(path, published.file(path)!);

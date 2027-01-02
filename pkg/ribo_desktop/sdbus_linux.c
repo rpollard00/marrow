@@ -46,7 +46,7 @@
 
 #define BLOOD_MAX_SOCK_CLIENTS 8
 #define BLOOD_MAX_SOCK_LINE 16384
-#define BLOOD_ICON_SIZE 16
+#define BLOOD_ICON_SIZE 20
 
 typedef struct owned_tray_item {
     int32_t id;
@@ -419,27 +419,52 @@ static int32_t normalize_color_scheme(uint32_t v) {
     return BLOOD_COLOR_SCHEME_NO_PREFERENCE;
 }
 
-/* 16x16 ARGB32 tray icon in network byte order per SNI IconPixmap spec. */
+/* 20x20 Blood-red Concept C nucleated cell ARGB32 tray icon in network byte order
+ * per SNI IconPixmap spec, matching web/roam-ui/brand/home/cell.ts. */
 static void build_fallback_icon_argb(uint8_t out[BLOOD_ICON_SIZE * BLOOD_ICON_SIZE * 4]) {
-    const float cx = (BLOOD_ICON_SIZE - 1) * 0.5f;
-    const float cy = (BLOOD_ICON_SIZE - 1) * 0.5f;
+    static const char *const cell[BLOOD_ICON_SIZE] = {
+        ".......hffrrr.......",
+        ".....hhccbbccrr.....",
+        "....hfcbaaaaabcdr...",
+        "...hfcaaaaaaaaabdr..",
+        "..fhbaaaaaaaaaaadr..",
+        ".fcbaaraaaaaaaaaacr.",
+        ".rcaaaaaaaabbbbaacr.",
+        ".rbaaaaaabbccccbabr.",
+        "rcaaaaaabccrrrrcbacr",
+        "rbaaaaaabdrffffrdabr",
+        "raaaraaacrfwhffrdabr",
+        "raaaaaaacrfhhffrdacr",
+        "rbaaaaaabcrfffrrcacr",
+        ".raaaaaaabcrrrrcbcr.",
+        ".rbaaaraabbccccbcdr.",
+        "..rdaaaaaaabbbbcdr..",
+        "...rdbaaaaaaabcdr...",
+        "....rrbaaaaabcdr....",
+        ".....rrrccccrrr.....",
+        ".......rrrrrr.......",
+    };
     for (int y = 0; y < BLOOD_ICON_SIZE; y++) {
         for (int x = 0; x < BLOOD_ICON_SIZE; x++) {
-            float dx = (float)x - cx;
-            float dy = (float)y - cy;
-            float d2 = dx * dx + dy * dy;
             size_t idx = ((size_t)y * BLOOD_ICON_SIZE + (size_t)x) * 4;
-            if (d2 <= 42.0f) {
-                uint8_t r = 198, g = 40, b = 56, a = 255;
-                if (d2 <= 18.0f && dx >= 0.0f && dy <= 0.0f) {
-                    r = 255;
-                    g = 228;
-                    b = 225;
-                }
-                out[idx + 0] = a;
-                out[idx + 1] = r;
-                out[idx + 2] = g;
-                out[idx + 3] = b;
+            uint32_t hex = 0;
+            bool opaque = true;
+            switch (cell[y][x]) {
+                case 'a': hex = 0x160408u; break;
+                case 'b': hex = 0x22060cu; break;
+                case 'c': hex = 0x5e0c1au; break;
+                case 'd': hex = 0x8f1125u; break;
+                case 'r': hex = 0xdc1f3au; break;
+                case 'f': hex = 0xff4057u; break;
+                case 'h': hex = 0xff5c77u; break;
+                case 'w': hex = 0xffc7d0u; break;
+                default: opaque = false; break;
+            }
+            if (opaque) {
+                out[idx + 0] = 255u;
+                out[idx + 1] = (uint8_t)((hex >> 16) & 0xffu);
+                out[idx + 2] = (uint8_t)((hex >> 8) & 0xffu);
+                out[idx + 3] = (uint8_t)(hex & 0xffu);
             } else {
                 out[idx + 0] = 0;
                 out[idx + 1] = 0;
@@ -555,7 +580,7 @@ static int sni_get_icon_name(
     (void)property;
     (void)error;
     blood_desktop *ctx = userdata;
-    return sd_bus_message_append(reply, "s", ctx->tray_icon_name ? ctx->tray_icon_name : "bloodpie");
+    return sd_bus_message_append(reply, "s", ctx->tray_icon_name ? ctx->tray_icon_name : "ribo");
 }
 
 static int sni_get_icon_pixmap(
@@ -1885,7 +1910,7 @@ blood_desktop *blood_desktop_create(const char *app_id, const char *variant) {
     ctx->variant = xstrdup(variant && variant[0] ? variant : "default");
     ctx->tray_id = xstrdup("bloodpie");
     ctx->tray_title = xstrdup("BloodPie");
-    ctx->tray_icon_name = xstrdup("bloodpie");
+    ctx->tray_icon_name = xstrdup("ribo");
     ctx->color_scheme = BLOOD_COLOR_SCHEME_NO_PREFERENCE;
     ctx->menu_revision = 1;
     ctx->listen_fd = -1;
@@ -2370,7 +2395,7 @@ int blood_desktop_notify(
     char *clean_summary = sanitize_notif_text(summary ? summary : "", 256, false, false);
     char *clean_body = sanitize_notif_text(body ? body : "", 1024, true, true);
     char *clean_icon = sanitize_notif_text(
-        icon_name && icon_name[0] ? icon_name : (ctx->tray_icon_name ? ctx->tray_icon_name : "bloodpie"),
+        icon_name && icon_name[0] ? icon_name : (ctx->tray_icon_name ? ctx->tray_icon_name : "ribo"),
         128, false, false
     );
     if (!clean_app || !clean_summary || !clean_body || !clean_icon) {
