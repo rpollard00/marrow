@@ -7,6 +7,7 @@
 #include <linux/dma-buf.h>
 #include <math.h>
 #include <png.h>
+#include <poll.h>
 #include <stdalign.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,6 +179,7 @@ struct BpVkTarget {
     VkImage sc_images[8];
     VkImageView sc_views[8];
     VkFramebuffer sc_fbs[8];
+    VkSemaphore sc_render_done[8];
     bool swapchain_dirty;
 
     VkImage off_image;
@@ -207,7 +209,6 @@ struct BpVkTarget {
     VkCommandBuffer cmds[BP_FRAMES_IN_FLIGHT];
     VkFence fences[BP_FRAMES_IN_FLIGHT];
     VkSemaphore img_avail[BP_FRAMES_IN_FLIGHT];
-    VkSemaphore render_done[BP_FRAMES_IN_FLIGHT];
     VkSemaphore frame_sems[BP_FRAMES_IN_FLIGHT][BP_MAX_FRAME_SEMS];
     uint32_t frame_sem_count[BP_FRAMES_IN_FLIGHT];
     uint64_t slot_seq[BP_FRAMES_IN_FLIGHT];
@@ -1001,7 +1002,13 @@ static bool bp_create_offscreen(BpVkTarget *tgt) {
 
 static void bp_destroy_swapchain(BpVkTarget *tgt) {
     VkDevice d = tgt->dev->device;
+    for (uint32_t i = 0; i < BP_FRAMES_IN_FLIGHT; i++) {
+        if (tgt->img_avail[i]) vkDestroySemaphore(d, tgt->img_avail[i], NULL);
+        tgt->img_avail[i] = VK_NULL_HANDLE;
+    }
     for (uint32_t i = 0; i < tgt->sc_count; i++) {
+        if (tgt->sc_render_done[i]) vkDestroySemaphore(d, tgt->sc_render_done[i], NULL);
+        tgt->sc_render_done[i] = VK_NULL_HANDLE;
         if (tgt->sc_fbs[i]) vkDestroyFramebuffer(d, tgt->sc_fbs[i], NULL);
         if (tgt->sc_views[i]) vkDestroyImageView(d, tgt->sc_views[i], NULL);
         tgt->sc_fbs[i] = VK_NULL_HANDLE;
@@ -1017,7 +1024,7 @@ static void bp_destroy_swapchain(BpVkTarget *tgt) {
 static bool bp_create_swapchain(BpVkTarget *tgt) {
     if (tgt->headless || !tgt->surface) return true;
     BpVkDevice *dev = tgt->dev;
-    vkDeviceWaitIdle(dev->device);
+    if (vkDeviceWaitIdle(dev->device) != VK_SUCCESS) return false;
     bp_destroy_swapchain(tgt);
 
     VkSurfaceCapabilitiesKHR caps;
@@ -1035,9 +1042,11 @@ static bool bp_create_swapchain(BpVkTarget *tgt) {
     tgt->width_px = w;
     tgt->height_px = h;
 
+    const uint32_t capacity = sizeof(tgt->sc_images) / sizeof(tgt->sc_images[0]);
+    if (caps.minImageCount > capacity) return false;
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount > 0 && count > caps.maxImageCount) count = caps.maxImageCount;
-    if (count > 8) count = 8;
+    if (count > capacity) count = capacity;
 
     VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) {
@@ -1058,11 +1067,24 @@ static bool bp_create_swapchain(BpVkTarget *tgt) {
         .presentMode = VK_PRESENT_MODE_FIFO_KHR,
         .clipped = VK_TRUE,
     };
-    if (vkCreateSwapchainKHR(dev->device, &sci, NULL, &tgt->swapchain) != VK_SUCCESS) return false;
-    vkGetSwapchainImagesKHR(dev->device, tgt->swapchain, &tgt->sc_count, NULL);
-    if (tgt->sc_count > 8) tgt->sc_count = 8;
-    vkGetSwapchainImagesKHR(dev->device, tgt->swapchain, &tgt->sc_count, tgt->sc_images);
+    VkSwapchainKHR swapchain;
+    if (vkCreateSwapchainKHR(dev->device, &sci, NULL, &swapchain) != VK_SUCCESS) return false;
+    tgt->swapchain = swapchain;
+    // Reject VK_INCOMPLETE: acquisition can return any image in the swapchain.
+    count = capacity;
+    if (vkGetSwapchainImagesKHR(dev->device, swapchain, &count, tgt->sc_images) != VK_SUCCESS || !count) goto fail;
+    tgt->sc_count = count;
+    VkSemaphoreCreateInfo sem_info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    VkSemaphore sem;
+    // Rebuild acquire semaphores too: a failed submit never consumed its acquire signal.
+    for (uint32_t i = 0; i < BP_FRAMES_IN_FLIGHT; i++) {
+        if (vkCreateSemaphore(dev->device, &sem_info, NULL, &sem) != VK_SUCCESS) goto fail;
+        tgt->img_avail[i] = sem;
+    }
     for (uint32_t i = 0; i < tgt->sc_count; i++) {
+        // Reacquiring this image and waiting on img_avail orders reuse after presentation.
+        if (vkCreateSemaphore(dev->device, &sem_info, NULL, &sem) != VK_SUCCESS) goto fail;
+        tgt->sc_render_done[i] = sem;
         VkImageViewCreateInfo ivci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = tgt->sc_images[i],
@@ -1070,7 +1092,9 @@ static bool bp_create_swapchain(BpVkTarget *tgt) {
             .format = tgt->color_fmt,
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
         };
-        if (vkCreateImageView(dev->device, &ivci, NULL, &tgt->sc_views[i]) != VK_SUCCESS) return false;
+        VkImageView view;
+        if (vkCreateImageView(dev->device, &ivci, NULL, &view) != VK_SUCCESS) goto fail;
+        tgt->sc_views[i] = view;
         VkFramebufferCreateInfo fbci = {
             .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
             .renderPass = tgt->render_pass,
@@ -1080,10 +1104,16 @@ static bool bp_create_swapchain(BpVkTarget *tgt) {
             .height = h,
             .layers = 1,
         };
-        if (vkCreateFramebuffer(dev->device, &fbci, NULL, &tgt->sc_fbs[i]) != VK_SUCCESS) return false;
+        VkFramebuffer fb;
+        if (vkCreateFramebuffer(dev->device, &fbci, NULL, &fb) != VK_SUCCESS) goto fail;
+        tgt->sc_fbs[i] = fb;
     }
     tgt->swapchain_dirty = false;
     return true;
+
+fail:
+    bp_destroy_swapchain(tgt);
+    return false;
 }
 
 static bool bp_init_target_common(BpVkTarget *tgt, uint32_t width_pt, uint32_t height_pt, uint32_t scale_120) {
@@ -1223,11 +1253,8 @@ static bool bp_init_target_common(BpVkTarget *tgt, uint32_t width_pt, uint32_t h
     if (vkAllocateCommandBuffers(d, &cbai, tgt->cmds) != VK_SUCCESS) return false;
 
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT };
-    VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     for (uint32_t i = 0; i < BP_FRAMES_IN_FLIGHT; i++) {
-        if (vkCreateFence(d, &fci, NULL, &tgt->fences[i]) != VK_SUCCESS ||
-            vkCreateSemaphore(d, &sci, NULL, &tgt->img_avail[i]) != VK_SUCCESS ||
-            vkCreateSemaphore(d, &sci, NULL, &tgt->render_done[i]) != VK_SUCCESS) return false;
+        if (vkCreateFence(d, &fci, NULL, &tgt->fences[i]) != VK_SUCCESS) return false;
     }
 
     VkSamplerCreateInfo smci = {
@@ -1473,8 +1500,6 @@ void bp_vk_target_destroy(BpVkTarget *tgt) {
     if (tgt->image_samp) vkDestroySampler(d, tgt->image_samp, NULL);
     for (uint32_t i = 0; i < BP_FRAMES_IN_FLIGHT; i++) {
         if (tgt->fences[i]) vkDestroyFence(d, tgt->fences[i], NULL);
-        if (tgt->img_avail[i]) vkDestroySemaphore(d, tgt->img_avail[i], NULL);
-        if (tgt->render_done[i]) vkDestroySemaphore(d, tgt->render_done[i], NULL);
     }
     if (tgt->cmd_pool) vkDestroyCommandPool(d, tgt->cmd_pool, NULL);
     if (tgt->quad_pso) vkDestroyPipeline(d, tgt->quad_pso, NULL);
@@ -1884,6 +1909,24 @@ static void bp_draw_images_range(BpVkTarget *tgt, VkCommandBuffer cb, uint32_t s
     }
 }
 
+static bool bp_wait_sync_fd_and_close(int *fd_ptr) {
+    struct pollfd pfd = { .fd = *fd_ptr, .events = POLLIN };
+    const uint64_t deadline = bp_now_ns() + 2000000000ULL;
+    bool ready = false;
+    for (;;) {
+        uint64_t now = bp_now_ns();
+        if (now >= deadline) break;
+        int timeout_ms = (int)((deadline - now + 999999ULL) / 1000000ULL);
+        int rc = poll(&pfd, 1, timeout_ms);
+        if (rc < 0 && errno == EINTR) continue;
+        ready = rc > 0 && (pfd.revents & POLLIN) && !(pfd.revents & (POLLERR | POLLNVAL));
+        break;
+    }
+    close(*fd_ptr);
+    *fd_ptr = -1;
+    return ready;
+}
+
 // Foreign producers hand off populated DMA-BUFs in GENERAL. Acquiring from
 // UNDEFINED permits the driver to discard the very pixels we are about to sample.
 // Return ownership in the same submission before the fence permits WPE reuse.
@@ -1968,14 +2011,15 @@ uint64_t bp_vk_target_render(
     uint32_t img_index = 0;
     if (!tgt->headless) {
         VkResult vr = vkAcquireNextImageKHR(d, tgt->swapchain, 16000000ULL, tgt->img_avail[fi], VK_NULL_HANDLE, &img_index);
-        if (vr == VK_TIMEOUT || vr == VK_NOT_READY) {
+        // Unsuccessful acquisition leaves img_avail unsignaled and the frame fence intact.
+        if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) {
+            if (vr == VK_ERROR_OUT_OF_DATE_KHR) tgt->swapchain_dirty = true;
             return 0;
         }
-        if (vr == VK_ERROR_OUT_OF_DATE_KHR) {
+        if (img_index >= tgt->sc_count) {
             tgt->swapchain_dirty = true;
             return 0;
         }
-        if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) return 0;
     }
 
     BpFrameUniforms ubo = {
@@ -2261,10 +2305,14 @@ uint64_t bp_vk_target_render(
                     tex->wait_fence_fd = -1;
                 } else {
                     vkDestroySemaphore(d, sem, NULL);
-                    close(tex->wait_fence_fd);
-                    tex->wait_fence_fd = -1;
                 }
             }
+        }
+        // Only a successful Vulkan import takes ownership of the sync file.
+        if (tex->wait_fence_fd >= 0 && !bp_wait_sync_fd_and_close(&tex->wait_fence_fd)) {
+            // Use the dummy texture until replacement, including on subsequent frames.
+            tex->valid = false;
+            continue;
         }
         if (!tex->acquired) {
             bp_transfer_dmabuf(cb, dev, tex, true);
@@ -2331,7 +2379,7 @@ uint64_t bp_vk_target_render(
         .commandBufferCount = 1,
         .pCommandBuffers = &cb,
         .signalSemaphoreCount = tgt->headless ? 0u : 1u,
-        .pSignalSemaphores = tgt->headless ? NULL : &tgt->render_done[fi],
+        .pSignalSemaphores = tgt->headless ? NULL : &tgt->sc_render_done[img_index],
     };
     vkResetFences(d, 1, &tgt->fences[fi]);
     if (vkQueueSubmit(dev->queue, 1, &si, tgt->fences[fi]) != VK_SUCCESS) {
@@ -2358,13 +2406,13 @@ uint64_t bp_vk_target_render(
         VkPresentInfoKHR pi = {
             .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
             .waitSemaphoreCount = 1,
-            .pWaitSemaphores = &tgt->render_done[fi],
+            .pWaitSemaphores = &tgt->sc_render_done[img_index],
             .swapchainCount = 1,
             .pSwapchains = &tgt->swapchain,
             .pImageIndices = &img_index,
         };
         VkResult pr = vkQueuePresentKHR(dev->queue, &pi);
-        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) tgt->swapchain_dirty = true;
+        if (pr != VK_SUCCESS) tgt->swapchain_dirty = true;
     }
 
     tgt->frame_ix++;
