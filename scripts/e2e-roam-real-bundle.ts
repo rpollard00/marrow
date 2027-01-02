@@ -101,6 +101,10 @@ const openai: Contract = ["pi.providers.openai", 2, "7ba511a07f47d735"];
 const conversation: Contract = ["pi.sessions.agent-conversation", 1, "a8c118a26774e39b"];
 const htmlWidget: Contract = ["pi.html-widgets.widget", 1, "3ee853fe939ce839"];
 const shownThings: Contract = ["pi.harness.shown-things", 1, "5cc5a91055a0056d"];
+const canvasBoard: Contract = ["pi.canvas.board", 1, "b4805a0cd94eb10b"];
+const sessionAgent: Contract = ["pi.sessions.agent", 1, "43909e44fc95b605"];
+const thingsList: Contract = ["pi.things.things-list", 1, "8259ed8b1441fe36"];
+const portsForwardsOn: Contract = ["pi.ports.forwards-on", 2, "796bba120b1e3471"];
 
 // Wire v6 framing, as in e2e-ribo-chord.ts. The only routed hold here uses
 // AgentConversation.hostAddress and its session address from the pinned bundle.
@@ -819,6 +823,9 @@ function localServices() {
   const finishHeldTurn = Promise.withResolvers<void>();
   const finishWidgetTurn = Promise.withResolvers<void>();
   let createdWidgetId = "";
+  let createdCanvasBoardId = "";
+  let createdMarkdownDocId = "";
+  let spawnedSubagentOutput = "";
   const heldText = "The local provider is holding this turn open.";
   const responsesAnswer = "The local Responses turn finished.";
   const catalog = [
@@ -991,6 +998,137 @@ function localServices() {
             { headers: sseHeaders },
           );
         }
+        if (latest?.includes("Roam Wave2 canvas board")) {
+          const toolOutputs = body.input.filter(item => item.type === "function_call_output");
+          if (toolOutputs.length === 0) {
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-w2-canvas-1" } })
+              + toolCallSse("fc_w2_cmake", "call_w2_cmake", "pi__canvas__board__make", {
+                name: "Wave2 Canvas",
+              }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          if (toolOutputs.length === 1) {
+            const rawOutput = toolOutputs[0].output;
+            const text = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput);
+            const matchId = text.match(/"board"\s*:\s*"([^"]+)"/);
+            if (matchId) createdCanvasBoardId = matchId[1];
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-w2-canvas-2" } })
+              + toolCallSse("fc_w2_cdraw", "call_w2_cdraw", "pi__canvas__board__draw", {
+                board: createdCanvasBoardId,
+                items: [
+                  {
+                    id: "w2rect",
+                    kind: "rect",
+                    x: 40,
+                    y: 40,
+                    w: 160,
+                    h: 90,
+                    rotation: 0,
+                    style: { color: "blue", stroke: "medium", fill: "tint" },
+                  },
+                  {
+                    id: "w2text",
+                    kind: "text",
+                    x: 60,
+                    y: 60,
+                    w: 180,
+                    h: 40,
+                    rotation: 0,
+                    style: { color: "ink", stroke: "thin", fill: "none" },
+                    text: "CANVAS_WAVE2_ITEM",
+                    size: 20,
+                  },
+                ],
+              }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          if (toolOutputs.length === 2) {
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-w2-canvas-3" } })
+              + toolCallSse("fc_w2_copen", "call_w2_copen", "pi__things__workspace__open", {
+                thing: createdCanvasBoardId,
+              }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-w2-canvas-4" } })
+            + sse(delta("WAVE2_CANVAS_DONE"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
+        if (latest?.includes("Roam Wave2 subagent spawn")) {
+          const toolOutputs = body.input.filter(item => item.type === "function_call_output");
+          if (toolOutputs.length === 0) {
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-w2-sub-1" } })
+              + toolCallSse("fc_w2_spawn", "call_w2_spawn", "pi__subagents__tools__spawn", {
+                name: "scout",
+                prompt: "WAVE2_SUBAGENT_TASK Report ready.",
+              }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          const rawOutput = toolOutputs[0].output;
+          spawnedSubagentOutput = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput);
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-w2-sub-2" } })
+            + sse(delta("WAVE2_SUBAGENT_PARENT_DONE"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
+        if (latest?.includes("WAVE2_SUBAGENT_TASK")) {
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-w2-sub-worker" } })
+            + sse(delta("WAVE2_SUBAGENT_REPLY"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
+        if (latest?.includes("Roam Wave2 markdown toolset")) {
+          const toolOutputs = body.input.filter(item => item.type === "function_call_output");
+          if (toolOutputs.length === 0) {
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-w2-doc-1" } })
+              + toolCallSse("fc_w2_dmake", "call_w2_dmake", "pi__markdown_documents__document__make", {
+                name: "Wave2 Live Doc",
+                markdown: "# Wave2\n\nMARROW_DOC_BODY",
+              }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          if (toolOutputs.length === 1) {
+            const rawOutput = toolOutputs[0].output;
+            const text = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput);
+            const matchId = text.match(/"document"\s*:\s*"([^"]+)"/);
+            if (matchId) createdMarkdownDocId = matchId[1];
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-w2-doc-2" } })
+              + toolCallSse("fc_w2_dopen", "call_w2_dopen", "pi__things__workspace__open", {
+                thing: createdMarkdownDocId,
+              }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-w2-doc-3" } })
+            + sse(delta("WAVE2_DOC_DONE"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
         return new Response(sse(delta(responsesAnswer)) + sse(complete), { headers: sseHeaders });
       }
       if (request.method === "POST" && path === "/token") {
@@ -1017,6 +1155,9 @@ function localServices() {
   return {
     server, exchanges, prompts, answer, responses, refreshes,
     finishHeldTurn, finishWidgetTurn, getCreatedWidgetId: () => createdWidgetId,
+    getCreatedCanvasBoardId: () => createdCanvasBoardId,
+    getCreatedMarkdownDocId: () => createdMarkdownDocId,
+    getSpawnedSubagentOutput: () => spawnedSubagentOutput,
     heldText, responsesAnswer,
   };
 }
@@ -2554,6 +2695,280 @@ async function main() {
       const addedStderr = desktop.stderr.slice(stderrStart);
       ok(!/(?:GLib|GObject|WebKit|Gtk)-CRITICAL|CRITICAL\s*\*\*/i.test(addedStderr),
         `Unexpected GLib/WebKit criticals:\n${addedStderr}`);
+    });
+
+    await scenario("Wave 2 live Canvas creation, agent drawing, and split-pane open", async () => {
+      const session = await responsesSession("Roam Wave2 canvas board");
+      const fromEvents = view.events.length;
+      const fromResponses = services.responses.length;
+      const chord = await ownerPeer();
+      const shownHold = await chord.hold(shownThings, { session }, "session", { session });
+      const eventStart = chord.eventLog.length;
+      try {
+        await typeAndSend("Roam Wave2 canvas board");
+        const firstRequest = await waitFor("POST /v1/responses for Wave 2 canvas", () => services.responses[fromResponses]);
+        const toolNames = (firstRequest.tools ?? []).map(tool => tool.name);
+        ok(toolNames.includes("pi__canvas__board__make"),
+          `Model request missing pi__canvas__board__make; tools=${JSON.stringify(toolNames)}`);
+        ok(toolNames.includes("pi__canvas__board__draw"),
+          `Model request missing pi__canvas__board__draw; tools=${JSON.stringify(toolNames)}`);
+        ok(toolNames.includes("pi__things__workspace__open"),
+          `Model request missing pi__things__workspace__open; tools=${JSON.stringify(toolNames)}`);
+
+        await waitFor("canvas draw round POST /v1/responses", () => services.responses[fromResponses + 1]);
+        await waitFor("canvas open round POST /v1/responses", () => services.responses[fromResponses + 2]);
+        const boardId = services.getCreatedCanvasBoardId();
+        ok(boardId.length > 0, "Expected created canvas board ID from make tool output");
+
+        const shownEvent = await waitFor("Wire v6 ShownThings slot 0 event for canvas board", () =>
+          chord.eventLog.slice(eventStart).find(ev =>
+            ev.hold === shownHold.id && ev.member === 0 && (ev.value as { thing?: string } | undefined)?.thing === boardId));
+        deepStrictEqual(shownEvent.value, { thing: boardId });
+
+        await shown("[data-canvas]");
+        await visibleText(view, transcript, "WAVE2_CANVAS_DONE");
+
+        const layout = await view.evaluate<{ transcriptVisible: boolean; canvasVisible: boolean; txRight: number; cxLeft: number }>(`(() => {
+          const tx = document.querySelector(${JSON.stringify(transcript)});
+          const cv = document.querySelector("[data-canvas]");
+          const tr = tx?.getBoundingClientRect();
+          const cr = cv?.getBoundingClientRect();
+          return {
+            transcriptVisible: !!tr && tr.width > 0 && tr.height > 0,
+            canvasVisible: !!cr && cr.width > 0 && cr.height > 0,
+            txRight: tr?.right ?? 0,
+            cxLeft: cr?.left ?? 0,
+          };
+        })()`);
+        equal(layout.transcriptVisible, true, "Transcript must remain visible alongside canvas split pane");
+        equal(layout.canvasVisible, true, "Canvas pane must be visible in split pane");
+        ok(layout.txRight <= layout.cxLeft + 12,
+          `Expected side-by-side split pane layout (transcript right=${layout.txRight}, canvas left=${layout.cxLeft})`);
+
+        const readBoardItems = async () => {
+          const held = await chord.hold(canvasBoard, { workspace: session, thing: boardId });
+          chord.release(held);
+          const itemsSlot = held.members.get(1) as { rows?: { id: string; body?: { kind?: string; text?: string } }[] } | undefined;
+          ok(itemsSlot && Array.isArray(itemsSlot.rows), `Missing pi.canvas.board items slot 1: ${JSON.stringify([...held.members.entries()])}`);
+          return itemsSlot.rows;
+        };
+        const beforeReload = await readBoardItems();
+        ok(beforeReload.some(it => it.id === "w2rect" && it.body?.kind === "rect"),
+          `Expected drawn rect w2rect on board, got ${JSON.stringify(beforeReload)}`);
+        ok(beforeReload.some(it => it.id === "w2text" && it.body?.kind === "text" && it.body?.text === "CANVAS_WAVE2_ITEM"),
+          `Expected drawn text w2text on board, got ${JSON.stringify(beforeReload)}`);
+
+        await reload(sessionComposer(session));
+        const afterReload = await readBoardItems();
+        ok(afterReload.some(it => it.id === "w2rect") && afterReload.some(it => it.id === "w2text" && it.body?.text === "CANVAS_WAVE2_ITEM"),
+          `Canvas items did not persist across reload: ${JSON.stringify(afterReload)}`);
+
+        const consoleErrs = view.events.slice(fromEvents).flatMap(event => {
+          if (event.method !== "Console.messageAdded") return [];
+          const message = event.params?.message;
+          return message?.level === "error" && message.source !== "network" ? [String(message.text ?? "")] : [];
+        });
+        deepStrictEqual(consoleErrs, [], "Browser console errors during Wave 2 canvas scenario");
+        await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+      } finally {
+        chord.release(shownHold);
+      }
+    });
+
+    await scenario("Wave 2 multi-conversation subagents UI binds non-1 conversation", async () => {
+      const session = await responsesSession("Roam Wave2 subagent spawn");
+      const fromEvents = view.events.length;
+      const fromResponses = services.responses.length;
+      const chord = await ownerPeer();
+
+      const listHold = await chord.hold(thingsList, { workspace: session, kind: "pi.sessions.agent", from: "here" });
+      const wsThings = (listHold.members.get(0) as { rows?: { thing: string; kind: string }[] } | undefined)?.rows ?? [];
+      chord.release(listHold);
+      const agentThing = wsThings.find(row => row.kind === "pi.sessions.agent")?.thing;
+      ok(agentThing, `Expected pi.sessions.agent thing in session ${session}, got ${JSON.stringify(wsThings)}`);
+
+      await typeAndSend("Roam Wave2 subagent spawn");
+      const firstRequest = await waitFor("POST /v1/responses for subagent spawn", () => services.responses[fromResponses]);
+      const toolNames = (firstRequest.tools ?? []).map(tool => tool.name);
+      ok(toolNames.includes("pi__subagents__tools__spawn"),
+        `Model request missing pi__subagents__tools__spawn; tools=${JSON.stringify(toolNames)}`);
+      await waitFor("subagent spawn parent follow-up round", () => services.responses[fromResponses + 1]);
+      await visibleText(view, transcript, "WAVE2_SUBAGENT_PARENT_DONE");
+
+      const subInfo = await waitFor("pi.sessions.agent publishes spawned subagent row", async () => {
+        const held = await chord.hold(sessionAgent, { workspace: session, thing: agentThing });
+        chord.release(held);
+        const convs = (held.members.get(1) as { rows?: { conversation: string; name?: string }[] } | undefined)?.rows ?? [];
+        const subs = (held.members.get(7) as { rows?: { conversation: string; name?: string }[] } | undefined)?.rows ?? [];
+        const subRow = subs.find(r => r.conversation !== "1") ?? convs.find(r => r.conversation !== "1");
+        if (subRow) return { subRow, convs, subs, members: [...held.members.entries()] };
+      }).catch(error => {
+        throw new Error(`${error}; spawnOutput=${services.getSpawnedSubagentOutput()}`);
+      });
+
+      const subConvId = subInfo.subRow.conversation;
+      ok(subConvId && subConvId !== "1", `Expected non-"1" subagent conversation id, got ${JSON.stringify(subInfo.subRow)}`);
+      ok(subInfo.convs.some(r => r.conversation === subConvId),
+        `pi.sessions.agent conversations slot 1 missing ${subConvId}: ${JSON.stringify(subInfo.convs)}`);
+
+      const subConvHold = await chord.hold(conversation, { session, conversation: subConvId }, "session", { session });
+      try {
+        const entries = await chord.call<{ items: unknown[]; more: boolean }>(
+          subConvHold, 1, "Subagent AgentConversation.entries", { limit: 10 });
+        ok(Array.isArray(entries.items), `Expected entries array for subagent conversation ${subConvId}`);
+      } finally {
+        chord.release(subConvHold);
+      }
+
+      const consoleErrs = view.events.slice(fromEvents).flatMap(event => {
+        if (event.method !== "Console.messageAdded") return [];
+        const message = event.params?.message;
+        return message?.level === "error" && message.source !== "network" ? [String(message.text ?? "")] : [];
+      });
+      deepStrictEqual(consoleErrs, [], "Browser console errors during Wave 2 subagent scenario");
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("Wave 2 Roam agent toolsets advertised and markdown doc opens in WPE", async () => {
+      const session = await responsesSession("Roam Wave2 markdown toolset");
+      const fromEvents = view.events.length;
+      const fromResponses = services.responses.length;
+      const chord = await ownerPeer();
+      const shownHold = await chord.hold(shownThings, { session }, "session", { session });
+      const eventStart = chord.eventLog.length;
+      try {
+        await typeAndSend("Roam Wave2 markdown toolset");
+        const firstRequest = await waitFor("POST /v1/responses for Wave 2 toolsets", () => services.responses[fromResponses]);
+        const toolNames = (firstRequest.tools ?? []).map(tool => tool.name);
+        for (const required of [
+          "pi__markdown_documents__document__make",
+          "pi__terminals__tools__open",
+          "pi__vcs__tools__comments",
+          "pi__context__tools__search",
+          "pi__ports__forwards__list",
+        ]) {
+          ok(toolNames.includes(required),
+            `Model request missing Wave 2 tool ${required}; tools=${JSON.stringify(toolNames)}`);
+        }
+
+        await waitFor("markdown doc open round POST /v1/responses", () => services.responses[fromResponses + 1]);
+        const docId = services.getCreatedMarkdownDocId();
+        ok(docId.length > 0, "Expected created markdown document ID from make tool output");
+
+        const shownEvent = await waitFor("Wire v6 ShownThings slot 0 event for markdown doc", () =>
+          chord.eventLog.slice(eventStart).find(ev =>
+            ev.hold === shownHold.id && ev.member === 0 && (ev.value as { thing?: string } | undefined)?.thing === docId));
+        deepStrictEqual(shownEvent.value, { thing: docId });
+
+        await shown("[data-markdown-documents-view]");
+        await visibleText(view, "[data-markdown-documents-text]", "MARROW_DOC_BODY");
+        await visibleText(view, transcript, "WAVE2_DOC_DONE");
+
+        const consoleErrs = view.events.slice(fromEvents).flatMap(event => {
+          if (event.method !== "Console.messageAdded") return [];
+          const message = event.params?.message;
+          return message?.level === "error" && message.source !== "network" ? [String(message.text ?? "")] : [];
+        });
+        deepStrictEqual(consoleErrs, [], "Browser console errors during Wave 2 markdown toolset scenario");
+        await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+      } finally {
+        chord.release(shownHold);
+      }
+    });
+
+    await scenario("Wave 2 workspace @ file mention expands actual workspace file content", async () => {
+      const wsDir = join(env.HOME!, "wave2-mention-ws");
+      mkdirSync(wsDir, { recursive: true });
+      const wsFile = join(wsDir, "workspace-secret.txt");
+      const marker = "MARROW_WORKSPACE_MENTION_PAYLOAD_42";
+      writeFileSync(wsFile, `Line one\n${marker}\n`);
+      ok(!wsFile.includes(join(dataDir, "uploads")), "Workspace mention file must not be under $data/uploads/");
+
+      const session = await makeSession("Roam Wave2 workspace mention",
+        { provider: await responsesProvider(), model: "gpt-4.1", thinking: "off" }, "home", wsDir);
+      const fromResponses = services.responses.length;
+      const fromEvents = view.events.length;
+      await inspectConversation(session, async (chord, hold) => {
+        await chord.call(hold, 2, "AgentConversation.submit with workspace @ mention", {
+          parts: [
+            "Read ",
+            {
+              kind: "mention",
+              type: "pi.files.file",
+              label: "workspace-secret.txt",
+              subject: { machine: "local", path: wsFile },
+            },
+          ],
+          whenBusy: "steer",
+          to: "agent",
+          requestId: randomUUID(),
+        });
+      });
+
+      const req = await waitFor("POST /v1/responses containing expanded workspace mention", () => services.responses[fromResponses]);
+      const reqText = JSON.stringify(req.input);
+      ok(reqText.includes(marker),
+        `Expected workspace file content ${marker} in /v1/responses request, got: ${reqText.slice(0, 1200)}`);
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("Wave 2 local port-forward HTTP reverse proxy serves auth 200 and rejects unauth 401", async () => {
+      const fromEvents = view.events.length;
+      const proxyBody = "MARROW_PORT_PROXY_OK";
+      const upstream = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/hello") {
+            return new Response(proxyBody, { status: 200, headers: { "content-type": "text/plain" } });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const chord = await ownerPeer();
+      let forwardId = "";
+      let fwdHold: Bound | undefined;
+      try {
+        fwdHold = await chord.hold(portsForwardsOn, { workspace: "home", machine: "local" });
+        const statusSlot = fwdHold.members.get(1) as { kind?: string } | undefined;
+        equal(statusSlot?.kind, "ready", `Expected ready port-forward carrier on local, got ${JSON.stringify(statusSlot)}`);
+
+        const opened = await chord.callSlot<{
+          forward: string; port: number; name: string; public: boolean; url: string; publicUrl: string | null;
+        }>(fwdHold, 1, "pi.ports.forwards-on.open", {
+          port: upstream.port, name: "wave2-proxy", public: false,
+        });
+        forwardId = opened.forward;
+        match(forwardId, /^[a-z0-9]{1,24}$/, `Invalid ForwardId ${JSON.stringify(forwardId)}`);
+        equal(opened.url, `${origin}/x/pi.ports/${forwardId}/`);
+        equal(opened.public, false);
+        equal(opened.publicUrl, null);
+
+        const targetUrl = `${origin}/x/pi.ports/${forwardId}/hello`;
+        const unauthResp = await http(targetUrl);
+        await responseText(unauthResp, 401, "unauthenticated port-forward request");
+
+        const token = await view.evaluate<string>("localStorage.getItem('pi.sign-in')");
+        ok(token, "Expected owner sign-in token in WebKit storage");
+        const authResp = await http(targetUrl, { headers: { Authorization: `Bearer ${token}` } });
+        const authBody = await responseText(authResp, 200, "authenticated port-forward request");
+        equal(authBody, proxyBody);
+
+        await chord.callSlot(fwdHold, 0, "pi.ports.forwards-on.close", { forward: forwardId });
+        forwardId = "";
+        await noUiErrors(fromEvents, /unsupported_contract|No port forward carrier/i);
+      } finally {
+        if (fwdHold && forwardId) {
+          try {
+            await chord.callSlot(fwdHold, 0, "cleanup port forward", { forward: forwardId });
+          } catch {
+            // Ignore cleanup failure if already closed.
+          }
+        }
+        if (fwdHold) chord.release(fwdHold);
+        await upstream.stop(true);
+      }
     });
 
     await scenario("Native Pi switcher Stop shows Start and reconnects to the shipping bundle", async () => {
