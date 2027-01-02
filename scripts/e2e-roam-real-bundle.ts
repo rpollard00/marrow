@@ -117,6 +117,17 @@ const a2aInbox: Contract = ["pi.agent-to-agent.inbox", 1, "372a9e89cc6aee38"];
 const modelTools: Contract = ["pi.model-tools.tools", 1, "6859211213a85467"];
 const docsTools: Contract = ["pi.docs.tools", 1, "c82a29c64465757d"];
 const searchSessions: Contract = ["pi.search.sessions", 1, "7346de29adf9ec20"];
+const sessionTools: Contract = ["pi.sessions.session-tools", 1, "9911e500c03def53"];
+const terminalsTools: Contract = ["pi.terminals.tools", 1, "8f7a2e52b490c0f9"];
+const vcsTools: Contract = ["pi.vcs.tools", 1, "3e5dd615398a7318"];
+const modelProvider: Contract = ["pi.providers.model-provider", 2, "59b1b5cf328042ac"];
+const modelProviderPromptCache: Contract = ["pi.providers.model-provider-prompt-cache", 1, "9c8d797e4122ae4b"];
+const sessionsPresence: Contract = ["pi.sessions.presence", 1, "9b8339684420af2f"];
+const sessionsHere: Contract = ["pi.sessions.here", 1, "570e57d465b78741"];
+const thingsPerson: Contract = ["pi.things.person", 1, "670dee83cca2940a"];
+const sessionDebug: Contract = ["pi.debug.session-debug", 1, "4694d5ac5992a327"];
+const backupContract: Contract = ["pi.backup.backup", 1, "b3d9d27ac5a57da1"];
+const controlPlugins: Contract = ["pi.control.plugins", 1, "286afcd283f877f9"];
 
 // Wire v6 framing, as in e2e-ribo-chord.ts. The only routed hold here uses
 // AgentConversation.hostAddress and its session address from the pinned bundle.
@@ -845,6 +856,10 @@ function localServices() {
   let createdCanvasBoardId = "";
   let createdMarkdownDocId = "";
   let spawnedSubagentOutput = "";
+  let multiTurnTargetWidgetId = "";
+  let multiTurnFramesOutput = "";
+  let multiTurnRunOutput = "";
+  let f06OverflowSent = false;
   const heldText = "The local provider is holding this turn open.";
   const responsesAnswer = "The local Responses turn finished.";
   const catalog = [
@@ -853,7 +868,7 @@ function localServices() {
     { id: "roam-catalog-test", name: "Roam catalog test model", reasoning: false },
   ].map(model => ({
     ...model, input: ["text", "image"], contextWindow: 200000, maxTokens: 8192,
-    cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+    cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 1 },
   }));
   const sse = (event: object) => `data: ${JSON.stringify(event)}\n\n`;
   const sseHeaders = { "content-type": "text/event-stream" };
@@ -1013,6 +1028,89 @@ function localServices() {
           return new Response(
             sse({ type: "response.created", response: { id: "roam-widget-send-ack" } })
             + sse(delta("WIDGET_SEND_ACK"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
+        if (latest?.includes("Roam Keith multiturn frames")) {
+          const framesOut = body.input.find(item => item.type === "function_call_output" && item.call_id === "call_keith_frames");
+          const runOut = body.input.find(item => item.type === "function_call_output" && item.call_id === "call_keith_run");
+          const targetId = multiTurnTargetWidgetId || createdWidgetId;
+          if (!framesOut) {
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-keith-mt-1" } })
+              + toolCallSse("fc_keith_frames", "call_keith_frames", "pi__html_widgets__widget__frames", {
+                widget: targetId,
+              }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          if (!runOut) {
+            const rawFrames = framesOut.output;
+            multiTurnFramesOutput = typeof rawFrames === "string" ? rawFrames : JSON.stringify(rawFrames);
+            let frameId = "";
+            try {
+              const parsed = JSON.parse(multiTurnFramesOutput) as { frames?: { frame?: string }[] };
+              frameId = parsed.frames?.[0]?.frame ?? "";
+            } catch {
+              frameId = "";
+            }
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-keith-mt-2" } })
+              + toolCallSse("fc_keith_run", "call_keith_run", "pi__html_widgets__widget__run", {
+                widget: targetId,
+                frame: frameId,
+                code: "return { title: document.getElementById('title')?.textContent ?? '', countText: document.getElementById('count')?.textContent ?? '', bumped: true };",
+              }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          const rawRun = runOut.output;
+          multiTurnRunOutput = typeof rawRun === "string" ? rawRun : JSON.stringify(rawRun);
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-keith-mt-3" } })
+            + sse(delta("MULTITURN_WIDGET_RUN_DONE"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
+        if (latest?.includes("Roam F06 seed history")) {
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-f06-seed" } })
+            + sse(delta("F06_SEED_ACK"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
+        if (latest?.includes("Roam F06 trigger overflow")) {
+          if (!f06OverflowSent) {
+            f06OverflowSent = true;
+            return Response.json(
+              { error: { message: "This model's maximum context length is 128000 tokens.", code: "context_length_exceeded" } },
+              { status: 400 },
+            );
+          }
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-f06-retry" } })
+            + sse(delta("F06_OVERFLOW_RECOVERED"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
+        if (latest?.includes("Roam F10 debug check")) {
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-f10-debug" } })
+            + sse(delta("F10_DEBUG_ACK"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
+        if (latest?.includes("Roam F03 backup message")) {
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-f03-backup" } })
+            + sse(delta("F03_BACKUP_ACK"))
             + sse(complete),
             { headers: sseHeaders },
           );
@@ -1177,6 +1275,10 @@ function localServices() {
     getCreatedCanvasBoardId: () => createdCanvasBoardId,
     getCreatedMarkdownDocId: () => createdMarkdownDocId,
     getSpawnedSubagentOutput: () => spawnedSubagentOutput,
+    setMultiTurnTargetWidgetId: (id: string) => { multiTurnTargetWidgetId = id; },
+    getMultiTurnFramesOutput: () => multiTurnFramesOutput,
+    getMultiTurnRunOutput: () => multiTurnRunOutput,
+    resetMultiTurnOutputs: () => { multiTurnFramesOutput = ""; multiTurnRunOutput = ""; },
     heldText, responsesAnswer,
   };
 }
@@ -3341,6 +3443,523 @@ async function main() {
       equal(await readAttention("home"), "error");
 
       await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("Multi-turn Keith widget__frames and widget__run execute live in WPE iframe", async () => {
+      ok(keithSession && keithWidgetId, "Expected Keith widget from earlier scenario");
+      services.setMultiTurnTargetWidgetId(keithWidgetId);
+      services.resetMultiTurnOutputs();
+      await go(sessionPath(keithSession));
+      await shown(sessionComposer(keithSession));
+      if (!await view.visible("[data-html-widgets-view] iframe[data-html-widgets-frame]")) {
+        await ui.click("[data-coding-add]");
+        await shown("[data-coding-add-menu]");
+        const itemSelector = `[data-coding-add-thing="${keithWidgetId}"]`;
+        if (await view.visible(itemSelector)) {
+          await ui.click(itemSelector);
+        } else {
+          await view.evaluate<boolean>(`(() => {
+            const tab = [...document.querySelectorAll("button, [role=tab]")].find(el =>
+              el.getClientRects().length && el.textContent?.trim() === "Keith Counter"
+              && !el.closest("[data-coding-add-menu]"));
+            if (!tab) return false;
+            tab.click();
+            return true;
+          })()`);
+          if (await view.visible("[data-coding-add-menu]")) await ui.key("Escape");
+        }
+      }
+      await shown("[data-html-widgets-view] iframe[data-html-widgets-frame]");
+      const frameCtx = await findWidgetFrameContext("Keith Widget Live");
+      await clickInWidgetFrame(frameCtx.contextId, "#add");
+      await findWidgetFrameContext("Count: 3");
+
+      const fromEvents = view.events.length;
+      const fromResponses = services.responses.length;
+      await typeAndSend("Roam Keith multiturn frames");
+      await waitFor("Turn 2 widget__frames request", () => services.responses[fromResponses]);
+      await waitFor("Turn 2 widget__run request", () => services.responses[fromResponses + 1]);
+      await waitFor("Turn 2 final response after widget__run", () => services.responses[fromResponses + 2]);
+      await visibleText(view, transcript, "MULTITURN_WIDGET_RUN_DONE");
+
+      const framesParsed = JSON.parse(services.getMultiTurnFramesOutput()) as {
+        frames?: { frame: string; width: number; height: number; visible: boolean }[];
+      };
+      ok(Array.isArray(framesParsed.frames) && framesParsed.frames.length > 0,
+        `Expected non-empty frames array, got ${services.getMultiTurnFramesOutput()}`);
+      const liveFrame = framesParsed.frames[0];
+      ok(typeof liveFrame.frame === "string" && liveFrame.frame.length > 0,
+        `Expected real frame ID, got ${JSON.stringify(liveFrame)}`);
+      ok(liveFrame.width > 0 && liveFrame.height > 0,
+        `Expected positive frame dimensions, got ${JSON.stringify(liveFrame)}`);
+      equal(liveFrame.visible, true, `Expected visible frame, got ${JSON.stringify(liveFrame)}`);
+
+      const runParsed = JSON.parse(services.getMultiTurnRunOutput()) as {
+        ok: boolean;
+        value?: { title: string; countText: string; bumped: boolean };
+        error?: string;
+      };
+      deepStrictEqual(runParsed, {
+        ok: true,
+        value: { title: "Keith Widget Live", countText: "Count: 3", bumped: true },
+      }, `Unexpected widget__run result: ${services.getMultiTurnRunOutput()}`);
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("F06 live auto-compaction and HTTP 400 overflow retry commit compaction summary", async () => {
+      const session = await responsesSession("Roam F06 overflow compaction");
+      const fromEvents = view.events.length;
+      const fromTurn1 = services.responses.length;
+      const pad = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma ";
+      await typeAndSend(`Roam F06 seed history ${pad.repeat(3)}`);
+      await waitFor("F06 Turn 1 /v1/responses", () => services.responses[fromTurn1]);
+      await visibleText(view, transcript, "F06_SEED_ACK");
+
+      const fromTurn2 = services.responses.length;
+      await typeAndSend("Roam F06 trigger overflow");
+      await waitFor("F06 Turn 2 attempt 1 (HTTP 400)", () => services.responses[fromTurn2]);
+      await waitFor("F06 Turn 2 retry (HTTP 200)", () => services.responses[fromTurn2 + 1]);
+      await visibleText(view, transcript, "F06_OVERFLOW_RECOVERED");
+
+      await inspectConversation(session, async (chord, hold) => {
+        const entries = await chord.call<{ items: { kind?: string }[] }>(
+          hold, 1, "F06 AgentConversation.entries", { limit: 50 });
+        ok(entries.items.some(item => item.kind === "pi.compaction"),
+          `Expected pi.compaction summary entry in transcript, got kinds=${JSON.stringify(entries.items.map(i => i.kind))}`);
+      });
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("F08 persistent tool toggles suppress offered tools and prompt cache persists across reload", async () => {
+      const fromEvents = view.events.length;
+      const chord = await ownerPeer();
+      const sessToolsHold = await chord.hold(sessionTools, { workspace: "home", thing: "pi.sessions.session-tools" });
+      const termToolsHold = await chord.hold(terminalsTools, { workspace: "home", thing: "pi.terminals.tools" });
+      const vcsToolsHold = await chord.hold(vcsTools, { workspace: "home", thing: "pi.vcs.tools" });
+      const pcTiersHold = await chord.hold(modelProviderPromptCache, { provider: "openai" });
+      const mpHold = await chord.hold(modelProvider, { thing: "openai" });
+      try {
+        const sDisabled = await chord.callSlot<string[]>(sessToolsHold, 0, "disable session archive", { tool: "archive", on: false });
+        ok(sDisabled.includes("archive"), `Expected archive disabled, got ${JSON.stringify(sDisabled)}`);
+        const tDisabled = await chord.callSlot<string[]>(termToolsHold, 0, "disable terminals open", { tool: "open", on: false });
+        ok(tDisabled.includes("open"), `Expected open disabled, got ${JSON.stringify(tDisabled)}`);
+        const vDisabled = await chord.callSlot<string[]>(vcsToolsHold, 0, "disable vcs comment", { tool: "comment", on: false });
+        ok(vDisabled.includes("comment"), `Expected comment disabled, got ${JSON.stringify(vDisabled)}`);
+
+        const tiers = pcTiersHold.members.get(0) as { retention: string; seconds: number }[] | undefined;
+        ok(Array.isArray(tiers) && tiers.some(t => t.retention === "short" && t.seconds > 0),
+          `Expected real prompt-cache tiers, got ${JSON.stringify(tiers)}`);
+        const cacheUpdated = await chord.callSlot<{ retention: string; warm: boolean }>(
+          mpHold, 1, "setPromptCache long warm", { retention: "long", warm: true });
+        deepStrictEqual(cacheUpdated, { retention: "long", warm: true });
+
+        await reload("[data-account]");
+
+        const sessToolsCheck = await chord.hold(sessionTools, { workspace: "home", thing: "pi.sessions.session-tools" });
+        const termToolsCheck = await chord.hold(terminalsTools, { workspace: "home", thing: "pi.terminals.tools" });
+        const vcsToolsCheck = await chord.hold(vcsTools, { workspace: "home", thing: "pi.vcs.tools" });
+        const mpCheck = await chord.hold(modelProvider, { thing: "openai" });
+        try {
+          ok((sessToolsCheck.members.get(0) as string[]).includes("archive"), "session-tools archive toggle did not persist");
+          ok((termToolsCheck.members.get(0) as string[]).includes("open"), "terminals.tools open toggle did not persist");
+          ok((vcsToolsCheck.members.get(0) as string[]).includes("comment"), "vcs.tools comment toggle did not persist");
+          deepStrictEqual(mpCheck.members.get(4), { retention: "long", warm: true }, "provider prompt-cache setting did not persist");
+        } finally {
+          chord.release(sessToolsCheck);
+          chord.release(termToolsCheck);
+          chord.release(vcsToolsCheck);
+          chord.release(mpCheck);
+        }
+
+        await responsesSession("Roam F08 disabled tools check");
+        const fromResp = services.responses.length;
+        await typeAndSend("Roam F08 tools check");
+        const req = await waitFor("F08 /v1/responses tools check", () => services.responses[fromResp]);
+        const toolNames = (req.tools ?? []).map(t => t.name);
+        ok(!toolNames.includes("pi__terminals__tools__open"),
+          `Disabled tool pi__terminals__tools__open still offered: ${JSON.stringify(toolNames)}`);
+        ok(toolNames.includes("pi__terminals__tools__list"),
+          `Enabled sibling pi__terminals__tools__list missing: ${JSON.stringify(toolNames)}`);
+        ok(!toolNames.includes("pi__vcs__tools__comment"),
+          `Disabled tool pi__vcs__tools__comment still offered: ${JSON.stringify(toolNames)}`);
+        ok(toolNames.includes("pi__vcs__tools__comments"),
+          `Enabled sibling pi__vcs__tools__comments missing: ${JSON.stringify(toolNames)}`);
+        await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+      } finally {
+        await chord.callSlot(sessToolsHold, 0, "re-enable session archive", { tool: "archive", on: true });
+        await chord.callSlot(termToolsHold, 0, "re-enable terminals open", { tool: "open", on: true });
+        await chord.callSlot(vcsToolsHold, 0, "re-enable vcs comment", { tool: "comment", on: true });
+        await chord.callSlot(mpHold, 1, "reset prompt cache", { retention: "short", warm: false });
+        chord.release(sessToolsHold);
+        chord.release(termToolsHold);
+        chord.release(vcsToolsHold);
+        chord.release(pcTiersHold);
+        chord.release(mpHold);
+      }
+    });
+
+    await scenario("F07 live multi-user presence tracks renamed owner, 2nd peer, disconnect and revocation", async () => {
+      const fromEvents = view.events.length;
+      const session = await makeSession("Roam F07 Presence");
+      const chord = await ownerPeer();
+
+      const personHold = await chord.hold(thingsPerson, { person: "owner" });
+      try {
+        await chord.callSlot(personHold, 0, "rename owner to Reese Live", { name: "Reese Live" });
+      } finally {
+        chord.release(personHold);
+      }
+
+      const readPresence = async (c: Chord) => {
+        const pHold = await c.hold(sessionsPresence, { session });
+        const hHold = await c.hold(sessionsHere, { session });
+        try {
+          return {
+            count: pHold.members.get(0) as number,
+            first: pHold.members.get(1) as { person: string; name: string }[],
+            here: (hHold.members.get(0) as { rows: { person: string; name: string }[] }).rows,
+          };
+        } finally {
+          c.release(pHold);
+          c.release(hHold);
+        }
+      };
+
+      const ownerPresHold = await chord.hold(sessionsPresence, { session });
+      let guestPeer: Chord | undefined;
+      try {
+        const solo = await readPresence(chord);
+        equal(solo.count, 1, `Expected solo presence count 1, got ${JSON.stringify(solo)}`);
+        ok(solo.first.some(p => p.name === "Reese Live") && !solo.first.some(p => p.name === "Owner"),
+          `Expected renamed owner "Reese Live" (not "Owner") in presence: ${JSON.stringify(solo)}`);
+        ok(solo.here.some(p => p.name === "Reese Live"),
+          `Expected "Reese Live" in pi.sessions.here: ${JSON.stringify(solo)}`);
+
+        const wsHold = await chord.hold(workspace, { workspace: session });
+        let guestToken = "";
+        let guestPerson = "";
+        try {
+          const invite = await chord.callSlot<{ url: string }>(wsHold, 1, "F07 createInvite", {
+            role: "member", uses: 1, expires: 604800000, note: "F07 Presence peer",
+          });
+          const hashAt = invite.url.indexOf("#");
+          ok(hashAt > 0, `Invite URL missing token fragment: ${invite.url}`);
+          const redeemed = JSON.parse(await responseText(
+            await http(`${origin}/_pi-roam/invite/`, {
+              method: "POST",
+              headers: { "content-type": "application/json", Origin: origin },
+              body: JSON.stringify({ token: invite.url.slice(hashAt + 1), name: "Ada Presence" }),
+            }),
+            200,
+            "F07 guest invite redeem",
+          )) as { token: string };
+          guestToken = redeemed.token;
+          const who = JSON.parse(await responseText(
+            await http(`${origin}/_pi-roam/signed-in`, { headers: { Authorization: `Bearer ${guestToken}` } }),
+            200,
+            "F07 guest signed-in",
+          )) as { person: string };
+          guestPerson = who.person;
+        } finally {
+          chord.release(wsHold);
+        }
+
+        guestPeer = await Chord.connect(origin, guestToken);
+        const guestPresHold = await guestPeer.hold(sessionsPresence, { session });
+        const joined = await waitFor("presence rises to 2 with both names", async () => {
+          const snap = await readPresence(chord);
+          return snap.count === 2 ? snap : undefined;
+        });
+        equal(joined.count, 2);
+        ok(joined.first.some(p => p.name === "Reese Live") && joined.first.some(p => p.name === "Ada Presence"),
+          `Expected both Reese Live and Ada Presence in presence: ${JSON.stringify(joined)}`);
+        ok(joined.here.some(p => p.name === "Reese Live") && joined.here.some(p => p.name === "Ada Presence"),
+          `Expected both Reese Live and Ada Presence in here: ${JSON.stringify(joined)}`);
+
+        guestPeer.release(guestPresHold);
+        guestPeer.close();
+        guestPeer = undefined;
+        const afterDrop = await waitFor("presence drops back to 1 after peer disconnect", async () => {
+          const snap = await readPresence(chord);
+          return snap.count === 1 ? snap : undefined;
+        });
+        equal(afterDrop.count, 1);
+        ok(afterDrop.first.every(p => p.name !== "Ada Presence"),
+          `Disconnected peer still in presence: ${JSON.stringify(afterDrop)}`);
+
+        guestPeer = await Chord.connect(origin, guestToken);
+        await guestPeer.hold(sessionsPresence, { session });
+        await waitFor("presence rises back to 2 before revocation", async () => {
+          const snap = await readPresence(chord);
+          return snap.count === 2 ? snap : undefined;
+        });
+        const wsRevoke = await chord.hold(workspace, { workspace: session });
+        try {
+          await chord.callSlot(wsRevoke, 14, "F07 revoke guest role", {
+            party: { kind: "person", person: guestPerson }, role: "none",
+          });
+        } finally {
+          chord.release(wsRevoke);
+        }
+        const afterRevoke = await waitFor("presence drops to 1 immediately on revocation", async () => {
+          const snap = await readPresence(chord);
+          return snap.count === 1 ? snap : undefined;
+        });
+        equal(afterRevoke.count, 1);
+        await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+      } finally {
+        guestPeer?.close();
+        chord.release(ownerPresHold);
+      }
+    });
+
+    await scenario("F10 live pi.debug.session-debug returns non-empty prompt, tools, instructions and compaction", async () => {
+      const debugDir = join(env.HOME!, "f10-debug-ws");
+      mkdirSync(debugDir, { recursive: true });
+      const instrMarker = "MARROW_F10_DEBUG_INSTRUCTION_XYZ";
+      writeFileSync(join(debugDir, "AGENTS.md"), `${instrMarker}\n`);
+
+      const session = await makeSession("Roam F10 debug inspector",
+        { provider: await responsesProvider(), model: "gpt-4.1", thinking: "off" }, "home", debugDir);
+      const chord = await ownerPeer();
+      const wsList = await chord.hold(thingsList, { workspace: session, kind: "pi.sessions.agent", from: "here" });
+      const rows = (wsList.members.get(0) as { rows?: { thing: string; kind: string }[] } | undefined)?.rows ?? [];
+      chord.release(wsList);
+      const agentThing = rows.find(r => r.kind === "pi.sessions.agent")?.thing;
+      ok(agentThing, `Expected agent thing in F10 session ${session}`);
+      const agHold = await chord.hold(sessionAgent, { workspace: session, thing: agentThing });
+      try {
+        await chord.callSlot(agHold, 2, "F10 setCompaction", {
+          conversation: "1",
+          compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
+        });
+      } finally {
+        chord.release(agHold);
+      }
+
+      const fromEvents = view.events.length;
+      await go(sessionPath(session));
+      await shown(sessionComposer(session));
+      await typeAndSend("Roam F10 debug check");
+      await visibleText(view, transcript, "F10_DEBUG_ACK");
+
+      await ui.click("[data-coding-add]");
+      await ui.text("Session info", "[data-coding-add-menu]");
+      await shown("[data-debug-pane]");
+      await shown("[data-debug-conversation-row]");
+      await ui.click("[data-debug-conversation-row]");
+
+      const dbgHold = await chord.hold(sessionDebug, { session }, "session", { session });
+      try {
+        const detail = await chord.callSlot<{
+          agent: { tools: string[]; callable: string[]; instructions: string | null; compaction: { reserveTokens?: number } | null; maxTurns: number | null };
+          prompt: { content: string; tools: { name: string }[] };
+        }>(dbgHold, 0, "F10 pi.debug.session-debug conversation detail", { conversation: "1" });
+        ok(detail.prompt.content.includes(instrMarker),
+          `prompt.content missing AGENTS.md marker: ${detail.prompt.content.slice(0, 300)}`);
+        ok(detail.agent.instructions?.includes(instrMarker),
+          `agent.instructions missing AGENTS.md marker: ${JSON.stringify(detail.agent.instructions)}`);
+        ok(detail.agent.tools.includes("read") && detail.agent.callable.includes("read"),
+          `agent.tools/callable missing read: ${JSON.stringify(detail.agent.tools)}`);
+        ok(detail.prompt.tools.some(t => t.name === "read"),
+          `prompt.tools missing read: ${JSON.stringify(detail.prompt.tools.map(t => t.name))}`);
+        equal(detail.agent.compaction?.reserveTokens, 16384,
+          `agent.compaction missing reserveTokens=16384: ${JSON.stringify(detail.agent.compaction)}`);
+      } finally {
+        chord.release(dbgHold);
+      }
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("F03 supervised backup restore stages .complete and restart atomically recovers messages", async () => {
+      const backupDir = join(root, "f03-backups");
+      const unsupDir = join(root, "f03-unsup");
+      const supDir = join(root, "f03-sup");
+      mkdirSync(backupDir, { recursive: true });
+      const sentinel = "F03_BACKUP_SECRET_MARKER_731";
+
+      const srcSession = await responsesSession("Roam F03 backup source");
+      await typeAndSend(`Roam F03 backup message ${sentinel}`);
+      await visibleText(view, transcript, "F03_BACKUP_ACK");
+
+      const chord = await ownerPeer();
+      const bHold = await chord.hold(backupContract, { workspace: "home", thing: "pi.backup.backup" });
+      let device = "";
+      const target = { type: "folder", settings: { machine: "local", path: backupDir } };
+      try {
+        await chord.callSlot(bHold, 5, "F03 set backup target", target);
+        await chord.callSlot(bHold, 4, "F03 enable backup", true);
+        const exported = await chord.callSlot<{ device: string }>(bHold, 6, "F03 export backup", {});
+        device = exported.device;
+        ok(device.length > 0, "Expected non-empty backup device ID");
+      } finally {
+        chord.release(bHold);
+      }
+
+      const startTempDaemon = async (label: string, dir: string, extraArgs: string[]) => {
+        const proc = start(label, [ribod, "start", "--dir", dir, "--home", env.HOME!, "--port", "0", "--web-dir", webDir, ...extraArgs], env);
+        const pFile = join(dir, "port.json");
+        const sock = join(dir, "chord.sock");
+        const dOrigin = await waitFor(`${label} port.json`, () => {
+          proc.assertAlive();
+          if (existsSync(pFile) && statSync(sock, { throwIfNoEntry: false })?.isSocket()) {
+            return JSON.parse(readFileSync(pFile, "utf8")).origin as string;
+          }
+        });
+        return { proc, sock, origin: dOrigin };
+      };
+
+      const unsup = await startTempDaemon("f03-unsup-ribod", unsupDir, []);
+      try {
+        const uPeer = await Chord.local(unsup.sock);
+        try {
+          const ub = await uPeer.hold(backupContract, { workspace: "home", thing: "pi.backup.backup" }, "server");
+          let errMsg = "";
+          try {
+            await uPeer.callSlot(ub, 3, "F03 unsupervised restore", { target, device });
+          } catch (err) {
+            errMsg = String(err);
+          }
+          ok(/supervisor/i.test(errMsg), `Expected notSupervised refusal, got: ${errMsg}`);
+          ok(!existsSync(join(unsupDir, "staged")), "Unsupervised restore must not create staged/");
+        } finally {
+          uPeer.close();
+        }
+      } finally {
+        await unsup.proc.stop();
+      }
+
+      const sup = await startTempDaemon("f03-sup-ribod", supDir, ["--supervised"]);
+      try {
+        const sPeer = await Chord.local(sup.sock);
+        try {
+          const sb = await sPeer.hold(backupContract, { workspace: "home", thing: "pi.backup.backup" }, "server");
+          await sPeer.callSlot(sb, 3, "F03 supervised restore", { target, device });
+          ok(existsSync(join(supDir, "staged", ".complete")), "Supervised restore did not create staged/.complete");
+        } finally {
+          sPeer.close();
+        }
+      } finally {
+        await sup.proc.stop();
+      }
+
+      const restored = await startTempDaemon("f03-restored-ribod", supDir, ["--supervised"]);
+      try {
+        ok(!existsSync(join(supDir, "staged")), "staged/ was not swapped out on startup");
+        const rPeer = await Chord.local(restored.sock);
+        try {
+          const conv = await rPeer.hold(conversation, { session: srcSession, conversation: "1" }, "session", { session: srcSession });
+          const entries = await rPeer.call<{ items: unknown[] }>(conv, 1, "F03 restored entries", { limit: 20 });
+          ok(JSON.stringify(entries.items).includes(sentinel),
+            `Restored conversation missing sentinel ${sentinel}: ${JSON.stringify(entries.items).slice(0, 600)}`);
+        } finally {
+          rPeer.close();
+        }
+      } finally {
+        await restored.proc.stop();
+      }
+    });
+
+    await scenario("F04 git plugin update check detects remote commit and source update clears offer", async () => {
+      const f04Dir = join(root, "f04-plugins");
+      const bareRepo = join(f04Dir, "remote.git");
+      const workRepo = join(f04Dir, "work");
+      const gitSrc = join(f04Dir, "git-plugin");
+      const daemonDir = join(f04Dir, "pi");
+      mkdirSync(bareRepo, { recursive: true });
+      mkdirSync(workRepo, { recursive: true });
+
+      const git = (cwd: string, ...args: string[]) => ui.command([
+        "git", "-C", cwd, "-c", "user.name=F04 E2E", "-c", "user.email=f04@marrow.local", ...args,
+      ]);
+      await git(bareRepo, "init", "--bare");
+      await git(workRepo, "init");
+      writeFileSync(join(workRepo, "plugin.json"), JSON.stringify({
+        name: "sample.git", title: "Sample Git", version: "1.0.0", description: "v1",
+      }));
+      await git(workRepo, "add", "plugin.json");
+      await git(workRepo, "commit", "-m", "initial v1");
+      await git(workRepo, "remote", "add", "origin", bareRepo);
+      const branch = (await git(workRepo, "symbolic-ref", "--short", "HEAD")).trim();
+      await git(workRepo, "push", "-u", "origin", branch);
+      await git(f04Dir, "clone", bareRepo, gitSrc);
+      const oldCommit = (await git(gitSrc, "rev-parse", "HEAD")).trim();
+
+      const f04Daemon = start("f04-ribod", [ribod, "start", "--dir", daemonDir, "--home", env.HOME!, "--port", "0", "--web-dir", webDir, "--supervised"], env);
+      const pFile = join(daemonDir, "port.json");
+      const ctrlSock = join(daemonDir, "server.sock");
+      try {
+        const f04Origin = await waitFor("f04-ribod port.json", () => {
+          f04Daemon.assertAlive();
+          if (existsSync(pFile) && statSync(ctrlSock, { throwIfNoEntry: false })?.isSocket()) {
+            return JSON.parse(readFileSync(pFile, "utf8")).origin as string;
+          }
+        });
+        const linkReply = await within(new Promise<string>((resolve, reject) => {
+          const s = createConnection(ctrlSock);
+          let buf = "";
+          s.on("connect", () => s.write('{"kind":"owner-link"}\n'));
+          s.on("data", chunk => {
+            buf += chunk.toString("utf8");
+            if (buf.includes("\n")) { s.end(); resolve(buf.trim()); }
+          });
+          s.on("error", reject);
+        }), "f04 owner-link");
+        const { token: linkToken } = JSON.parse(linkReply) as { token: string };
+        const signed = JSON.parse(await responseText(
+          await http(`${f04Origin}/_pi-roam/sign-in/owner/`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token: linkToken }),
+          }),
+          200,
+          "f04 owner sign-in",
+        )) as { token: string };
+        const fPeer = await Chord.connect(f04Origin, signed.token);
+        try {
+          const cp = await fPeer.hold(controlPlugins, {}, "server");
+          const preview = await fPeer.callSlot<{ kind: string; ticket?: string; offered?: string[] }>(
+            cp, 7, "F04 preview git plugin", { source: gitSrc });
+          equal(preview.kind, "ready", `Expected ready preview for git plugin, got ${JSON.stringify(preview)}`);
+          ok(preview.ticket, "Missing install ticket");
+          await fPeer.callSlot(cp, 6, "F04 install git plugin", { ticket: preview.ticket, turnOn: preview.offered ?? [] });
+
+          writeFileSync(join(workRepo, "plugin.json"), JSON.stringify({
+            name: "sample.git", title: "Sample Git", version: "2.0.0", description: "v2",
+          }));
+          await git(workRepo, "add", "plugin.json");
+          await git(workRepo, "commit", "-m", "bump to v2");
+          await git(workRepo, "push", "origin", branch);
+          const newCommit = (await git(workRepo, "rev-parse", "HEAD")).trim();
+          ok(newCommit !== oldCommit, "Expected distinct v2 commit");
+
+          const checked = await fPeer.callSlot<{
+            source: string;
+            update: { checkedAt: number; result: { kind: string; to?: { commit?: string } } } | null;
+          }[]>(cp, 3, "F04 checkUpdates", {});
+          const entry = checked.find(row => row.source.includes(gitSrc));
+          ok(entry?.update?.result?.kind === "available" && entry.update.result.to?.commit === newCommit,
+            `Expected remote update offer for ${newCommit}, got ${JSON.stringify(checked)}`);
+
+          const updated = await fPeer.callSlot<{ kind: string }>(cp, 13, "F04 update git source", { source: gitSrc });
+          equal(updated.kind, "changed", `Expected changed outcome, got ${JSON.stringify(updated)}`);
+          equal((await git(gitSrc, "rev-parse", "HEAD")).trim(), newCommit);
+
+          const rechecked = await fPeer.callSlot<{
+            source: string;
+            update: { checkedAt: number; result: { kind: string } } | null;
+          }[]>(cp, 3, "F04 re-checkUpdates after update", {});
+          const rowAfter = rechecked.find(r => r.source.includes(gitSrc));
+          ok(rowAfter, `Missing git source row after update: ${JSON.stringify(rechecked)}`);
+          ok(!rowAfter.update || rowAfter.update.result?.kind === "none",
+            `Expected cleared update offer after update, got ${JSON.stringify(rowAfter)}`);
+          fPeer.release(cp);
+        } finally {
+          fPeer.close();
+        }
+      } finally {
+        await f04Daemon.stop();
+      }
     });
 
     await scenario("Native Pi switcher Stop shows Start and reconnects to the shipping bundle", async () => {

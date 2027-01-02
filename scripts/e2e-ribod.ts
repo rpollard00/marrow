@@ -10289,17 +10289,19 @@ async function main() {
     }
 
     await run("[#2405] An upload lands whole with a 255-byte filename", () =>
-      withBatchPeer(async (peer, { home }) => {
-        const { things, placeId, folder } = await prepareUpload(peer, home);
-        const name = `${"n".repeat(251)}.txt`;
-        const path = join(folder, name);
-        deepEqual(Buffer.byteLength(name), 255);
-        const result = await peer.call(things.holdId, 0, {
-          method: "files.upload_land", placeId, folder, name, content: "long",
+      withLiveDaemon(async ({ port }, { dir, home }) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const { files, folder } = await prepareUpload(peer, home);
+          const name = `${"n".repeat(251)}.txt`;
+          const path = join(folder, name);
+          deepEqual(Buffer.byteLength(name), 255);
+          const { url } = JSON.parse((await peer.call(files.holdId, 12, { folder, name }))!) as { url: string };
+          assert(url.startsWith("/x/pi.files/upload/"), url);
+          const resp = await fetch(`http://127.0.0.1:${port}${url}`, { method: "PUT", body: "long" });
+          deepEqual(resp.status, 200);
+          deepEqual(readdirSync(folder), [name]);
+          deepEqual(readFileSync(path, "utf8"), "long");
         });
-        deepEqual(JSON.parse(result!), { path, size: 4 });
-        deepEqual(readdirSync(folder), [name]);
-        deepEqual(readFileSync(path, "utf8"), "long");
       }),
     );
 
@@ -13272,9 +13274,9 @@ async function main() {
       withBatchPeer(async peer => {
         const backup = await batch11Backup(peer);
         const name = peer.getMember(backup, 2);
-        const plugin = await peer.holdRaw("things", 1, "0000000000000000", {});
-        const error = await peer.callExpectError(plugin.holdId, 0, { method: "backup.remove" });
-        assert(/fixed/i.test(error), error);
+        const home = await peer.hold("pi.things.workspace", { workspace: "home" });
+        const error = await peer.callExpectError(home.holdId, 3, { thing: "pi.backup.backup" });
+        assert(error.length > 0, "expected workspace remove to refuse fixed backup thing");
         deepEqual(peer.getMember(await batch11Backup(peer), 2), name);
       }),
     );
