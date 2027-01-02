@@ -26,6 +26,11 @@ Run `./scripts/ci.sh` before every push (installed as `.git/hooks/pre-push` via 
   - Reserve independent reviewer / `interrogate` passes for genuinely contested designs or high-risk security/C-FFI/WAL changes when warranted — do **not** run routine per-commit cross-model audit gates.
 - **Single integrator:** Only the coordinator merges/cherry-picks verified commits onto `main`, runs `./scripts/ci.sh`, pushes to `origin/main`, and cuts releases. Workers commit locally on their worktree branch and never push.
 
+## Deliberate Upstream Divergences & Anti-Fake-Wiring Rule
+
+- **No Radius (deliberate exclusion):** Earendil's **Radius** hosted/monetization layer (`plugins/radius/`, `pi.radius.*` web bundle, `"Sign in with Radius"`, Radius account/relay/hosted-share upsells) is **intentionally removed from Marrow**. Never re-introduce Radius plugins, UI copy, or Radius parity requirements during upstream audits or feature waves; keep Marrow 100% self-hosted / local-first / direct-provider / direct-SSH / direct-invite.
+- **No fake-wired parity or stub-asserting tests:** A feature is NOT at parity if it only passes unit tests on disconnected Blood structs, only speaks private non-`pi.*` RPCs that `build/roam-web` never calls, or passes E2E tests by asserting stub refusals/no-op strings (e.g. fake timestamps, hardcoded `[]`, unconditional `notSupervised`, or `{"frames":[]}` on a mounted surface). Every user-facing feature, advertised agent tool, and `WEB_CONTRACTS` contract must be verified **end-to-end on the real surface** (`build/roam-web` in headless Cage + WPE WebKit, or compiled `mito` binary + live PTY) asserting real non-stub behavior.
+
 ## Blood First-Party Packages & External Utilities
 
 Prefer existing Blood first-party packages and upstream Pi utility flows over hand-rolling code:
