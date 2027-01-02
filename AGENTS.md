@@ -9,25 +9,22 @@ Run `./scripts/ci.sh` before every push (installed as `.git/hooks/pre-push` via 
 - Full 29-package sweep: `./scripts/ci.sh --all --parity`.
 - Encode behavioral contracts, regressions, and architecture invariants as Blood tests first (see `marrow-testing`), not prose or Python regexes.
 
-## Continuous Subagents & Single Integrator Workflow
+## Mako Self-Verification & Single Integrator Workflow
 
-- **Always delegate via T3 (`mcp_t3-code_delegate_task`)** — NEVER via Antigravity `invoke_subagent` (especially for `gemini-helium`, so workers get full T3 worktree/runtime access without sandbox cancellations).
-- **Continuous rolling pool (no wave barriers):** Keep **~16–20 concurrent T3 subagents** active at all times on strictly disjoint package/file ownership (`isolation: "worktree"` for builders, `isolation: "shared"` for read-only auditors/architects). Never drift back down to 8–10 lanes while disjoint work remains.
-- **High-scope mega-batches per lane (standing throughput rule):** Maximize work done per lane without reducing the 16–20 lane concurrency:
-  - Assign **full vertical subsystems or 20–40 cohesive parity/wiring gaps per production builder lane** (e.g., an entire cross-package daemon or CLI seam, or multi-package tightly coupled wiring) instead of 3–5 tiny isolated fixes.
-  - Assign **50–75 compiled-binary scenarios per live E2E lane** so the single release build cost is amortized across high scenario volume.
-- **Batched wave auditing & strict No-Nitpick Blocker Rule:**
-  - Keep **single-pass targeted cross-model audits** (`gpt-6.2-sol`) for heavyweight `gpt-6.3-astra` commits touching SQLite/WAL, ACLs, security, C-FFI, or crash-safety.
-  - For pure E2E script batches (`scripts/e2e-*.ts`) and small verified micro-fixes, **skip per-commit audits** and run **1–2 batched cross-model audits against `main` per wave** covering the combined wave diff instead (relying on compiled-binary E2E runs, `check-guardrails.py --strict`, and `scripts/parity-truth.py --check-dupes` per commit).
-  - **HOLD ONLY for concrete, reproducible defects in the commit's own diff (`HEAD^..HEAD`):** defects that either (a) break an actual upstream test case in `/tmp/upstream-pi-ref/` (cite the upstream test!), or (b) cause a real, practical security/path escape, SQLite/WAL corruption, C/FFI leak or UAF, unbounded production wait/hang, broken API/wire contract, or duplicate/falsified `#ID` claim.
-  - **NO INVENTED EDGE CASES / NO CODE BLOAT:** NEVER invent obscure hypothetical edge cases (unrealistic OS states, exotic triggers, synthetic race/corner conditions that upstream does not test and normal users never hit) just to find something to fix or `HOLD` on. Both builders and auditors must stay strictly anchored to real upstream `/tmp/upstream-pi-ref/` tests, real live E2E failures, and practical production bugs; any theoretical observation belongs under `Notes:` with a **MERGE** verdict.
-  - **NEVER HOLD** on pre-existing lines outside the diff, additive struct fields with defaults that pass `blood check`, unconditional `await child.exited` after `SIGKILL` (required to reap zombies), base-branch diff noise, test-helper style nits, or disclaimers that tests were not run; place non-blocking observations under `Notes:` with a **MERGE** verdict.
-- **Single integrator:** Only the coordinator merges/cherry-picks audited commits onto `main`, runs `./scripts/ci.sh`, pushes to `origin/main`, and updates parity tracking. Workers commit locally on their worktree branch and never push.
-- **Standing Codex-first high-parallelism routing (standard tier ONLY):** Maximize OpenAI `codex` throughput with `options: { reasoningEffort: "high", serviceTier: "default" }` (NEVER `"priority"`):
-  - `codex` / `gpt-6.3-astra` — complex multi-seam, crash-safety, architecture, and heavyweight `GAP-OPEN` batches (cross-audited by `gpt-6.2-sol`).
-  - `codex` / `gpt-6.2-sol` — parallel builders, fixers, and live E2E batches (wave-audited against `main` by `gpt-6.1-terra`).
-  - `codex` / `gpt-6.1-terra` — batched wave-level read-only cross-model audits against `main` under the No-Nitpick Blocker Rule.
-  - Keep `antigravity` / `gemini-helium` (`options: { thought_level: "high" }`) and `opencode` / `opencode-go/deepseek-v4.1-flash` (`options: { variant: "high" }`) as fallback capacity if Codex is ever throttled.
+- **Always delegate via T3 (`mcp_t3-code_delegate_task`)** — NEVER via Antigravity `invoke_subagent` for coding/research tasks (so workers get full T3 worktree/runtime access without sandbox cancellations). Exception: Antigravity's `image-generator` subagent when generating visual concepts.
+- **Standing Neon-first routing:**
+  - `antigravity` / `gemini-4-neon` (`options: { thought_level: "high" }`) — **primary implementation agent** for vertical features, multi-seam wiring, crash-safety, architecture, and complex bug fixes.
+  - `antigravity` / `gemini-helium` (`options: { thought_level: "high" }`) — routine/easy fixes, focused research/blueprints, and live E2E test suites.
+  - `codex` / `gpt-6.3-astra` (`options: { reasoningEffort: "high", serviceTier: "default" }`, NEVER `"priority"`) — secondary heavy capacity when explicitly requested (e.g. animation/creative passes or extra parallel heavy work).
+- **Focused disjoint lanes:** Keep one writer per writable resource (`isolation: "worktree"` for builders, `isolation: "shared"` for read-only investigation). Size each lane around a cohesive vertical subsystem or feature slice rather than fragmenting work into micro-patches.
+- **`$mako` self-verification (replaces mandatory cross-model audits):**
+  - Follow the `$mako` workflow (`/home/reese/.gemini/config/skills/mako/SKILL.md` + `references/execution.md` + `playbooks/feature.md`):
+    1. Define observable acceptance conditions and their matching real-surface verification method before editing.
+    2. Anchor strictly to real upstream `/tmp/upstream-pi-ref/` contracts/tests, live E2E behavior, and practical production defects — **no invented hypothetical edge cases or code bloat**.
+    3. Self-verify on the **real surface** before committing: failing-first Blood regressions, `blood check` / zero-warning `lint` / `test`, compiled-binary / live Cage + WPE WebKit (`build/roam-web`) or CLI/PTY checks where behavior touches live UI/runtime, `deslop` within task scope, `python3 scripts/check-guardrails.py --strict`, `python3 scripts/audit-wave-diff.py --staged --strict`, and `python3 scripts/parity-truth.py --check-dupes`.
+    4. Satisfy the `$mako` completion gate: match every acceptance condition to concrete command output, observed state, and tested revision; disclose any unverified gap honestly.
+  - Reserve independent reviewer / `interrogate` passes for genuinely contested designs or high-risk security/C-FFI/WAL changes when warranted — do **not** run routine per-commit cross-model audit gates.
+- **Single integrator:** Only the coordinator merges/cherry-picks verified commits onto `main`, runs `./scripts/ci.sh`, pushes to `origin/main`, and cuts releases. Workers commit locally on their worktree branch and never push.
 
 ## Blood First-Party Packages & External Utilities
 
