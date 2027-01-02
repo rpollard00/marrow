@@ -105,6 +105,18 @@ const canvasBoard: Contract = ["pi.canvas.board", 1, "b4805a0cd94eb10b"];
 const sessionAgent: Contract = ["pi.sessions.agent", 1, "43909e44fc95b605"];
 const thingsList: Contract = ["pi.things.things-list", 1, "8259ed8b1441fe36"];
 const portsForwardsOn: Contract = ["pi.ports.forwards-on", 2, "796bba120b1e3471"];
+const secretsRecovery: Contract = ["pi.secrets.recovery", 1, "8cdfd1f1d8162f76"];
+const secretsVaultSettings: Contract = ["pi.secrets.vault-settings", 1, "59c0291a4a3bfea5"];
+const publicAddress: Contract = ["pi.public-address.address", 2, "d78d1d92f92ca1ad"];
+const sshConfigHosts: Contract = ["pi.ssh.config-hosts", 1, "4b6f88ad66195d18"];
+const sshHost: Contract = ["pi.ssh.host", 1, "3fde50844a8aaeb3"];
+const sshTargets: Contract = ["pi.ssh.targets", 1, "b5d39674238b5e27"];
+const environmentsMachines: Contract = ["pi.environments.machines", 1, "2d7069598f60544a"];
+const a2aMessages: Contract = ["pi.agent-to-agent.messages", 1, "b12330a4990480f1"];
+const a2aInbox: Contract = ["pi.agent-to-agent.inbox", 1, "372a9e89cc6aee38"];
+const modelTools: Contract = ["pi.model-tools.tools", 1, "6859211213a85467"];
+const docsTools: Contract = ["pi.docs.tools", 1, "c82a29c64465757d"];
+const searchSessions: Contract = ["pi.search.sessions", 1, "7346de29adf9ec20"];
 
 // Wire v6 framing, as in e2e-ribo-chord.ts. The only routed hold here uses
 // AgentConversation.hostAddress and its session address from the pinned bundle.
@@ -690,10 +702,17 @@ class Wayland {
         if (name !== null && ![node.innerText?.trim(), node.getAttribute("aria-label"), node.getAttribute("title")].includes(name)) continue;
         const before = node.getBoundingClientRect();
         if (before.top < 0 || before.bottom > innerHeight) node.scrollIntoView({ block: "center" });
-        const box = node.getBoundingClientRect();
-        const x = Math.round(box.left + box.width / 2), y = Math.round(box.top + box.height / 2);
+        let box = node.getBoundingClientRect();
+        let x = Math.round(box.left + box.width / 2), y = Math.round(box.top + box.height / 2);
         const root = nested ? host.shadowRoot : document;
-        const hit = root.elementFromPoint(x, y);
+        let hit = root.elementFromPoint(x, y);
+        if (hit && !node.contains(hit)) {
+          node.scrollIntoView({ block: "center" });
+          box = node.getBoundingClientRect();
+          x = Math.round(box.left + box.width / 2);
+          y = Math.round(box.top + box.height / 2);
+          hit = root.elementFromPoint(x, y);
+        }
         if (hit && node.contains(hit)) return { x, y: y + 720 - innerHeight };
       }
     })()`));
@@ -1179,8 +1198,11 @@ async function main() {
   for (const binary of [ribo, ribod]) ok(existsSync(binary), `Missing release binary ${binary}`);
   const manifest = JSON.parse(readFileSync(join(webDir, "manifest.json"), "utf8")) as {
     set: { base: string; combined: string; plugins: { name: string }[] };
+    assets?: string[];
   };
   ok(manifest.set.plugins.some(plugin => plugin.name === "marrow-labs"), "Expected the shipping bundle manifest");
+  equal(manifest.set.plugins.length, 41, `Expected 41-facet Ribo bundle, got ${manifest.set.plugins.length}`);
+  ok(!manifest.set.plugins.some(plugin => plugin.name === "radius"), "Unexpected radius facet in 41-facet bundle");
   const root = mkdtempSync("/tmp/roam-e2e-");
   const children: Process[] = [];
   const start: StartProcess = (label, args, env, input) => {
@@ -1323,7 +1345,7 @@ async function main() {
     const chordUrl = origin.replace(/^http/, "ws") + "/chord";
     await scenario("Fresh owner-link sign-in and shipping UI on Wire v6 /chord", async () => {
       await view.until("the real account control", async () => await view.visible("[data-account]") ? true : undefined);
-      equal(await view.evaluate("document.title"), "Pi Roam");
+      equal(await view.evaluate("document.title"), "Ribo");
       const actual = await view.evaluate<string[]>("Array.from(document.scripts, script => new URL(script.src, location.href).pathname)");
       ok(actual.includes(baseScript) && actual.includes(manifest.set.combined), "WPE did not load the pinned base and facets");
       for (const asset of [baseScript, manifest.set.combined]) {
@@ -2319,7 +2341,7 @@ async function main() {
     });
 
     for (const [name, selector, ready, contract] of [
-      ["All People", "people", "Manage access and sign-ins for this Pi.", "people"],
+      ["All People", "people", "Manage access and sign-ins for this Ribo.", "people"],
       ["All Groups", "groups", "No groups yet", "groups"],
       ["All Invite Links", "links", "No open invite links", "invite-links"],
     ]) {
@@ -2336,7 +2358,7 @@ async function main() {
     }
 
     for (const [name, id, content, contract] of [
-      ["This device", "local", "[data-radius-this-device]", "pi.radius.this-device"],
+      ["This device", "local", '[data-ports-machine="local"]', "pi.ports.forwards-on"],
       ["Backup", "pi.backup.backup", "[data-backup-settings]", "pi.backup.backup"],
     ]) {
       await scenario(`${name} opens without unsupported_contract errors`, async () => {
@@ -2356,17 +2378,17 @@ async function main() {
       await noUiErrors(from, settingsError);
     });
 
-    await scenario("Plugins opens Marrow Labs and Radius details and completes Check updates", async () => {
+    await scenario("Plugins opens Marrow Labs details, excludes Radius, and completes Check updates", async () => {
       const from = view.events.length;
       await go(homeSettings);
       await ui.click("[data-chrome-plugins-row]");
       await shown("[data-chrome-plugins]");
-      for (const plugin of ["marrow-labs", "radius"]) {
-        await ui.click(`[data-chrome-plugin="${plugin}"]`);
-        await shown(`[data-chrome-plugin-view="${plugin}"] [data-chrome-plugin-facts]`);
-        await noUiErrors(from, settingsError);
-        await ui.click("[data-chrome-plugin-up]");
-      }
+      equal(await view.visible('[data-chrome-plugin="radius"]'), false, "Radius plugin must not be present in 41-facet bundle");
+      equal(await view.evaluate(`document.querySelectorAll('[data-chrome-plugin]').length > 0`), true, "Expected plugin list rows");
+      await ui.click('[data-chrome-plugin="marrow-labs"]');
+      await shown('[data-chrome-plugin-view="marrow-labs"] [data-chrome-plugin-facts]');
+      await noUiErrors(from, settingsError);
+      await ui.click("[data-chrome-plugin-up]");
       await ui.click("[data-chrome-plugins-check] button");
       await visibleText(view, '[data-chrome-plugins-check=""]', "Checked ");
       await sawContract(from, "pi.control.plugins");
@@ -2971,6 +2993,356 @@ async function main() {
       }
     });
 
+    await scenario("Wave 3 Ribo branding, Mitosis hero lockup, and zero Radius or Pi Roam leaks", async () => {
+      const fromEvents = view.events.length;
+      await go("/w/home?app=pi.home.app");
+      await shown("[data-home-app]");
+      await shown("[data-home-hero]");
+      const title = await view.evaluate<string>("document.title");
+      ok(title.includes("Ribo"), `Expected document.title to contain Ribo, got ${JSON.stringify(title)}`);
+      ok(!title.includes("Pi Roam"), `document.title leaked Pi Roam: ${JSON.stringify(title)}`);
+
+      const webmanifest = JSON.parse(await responseText(await http(origin + "/manifest.webmanifest"), 200, "manifest.webmanifest")) as {
+        name?: string; short_name?: string;
+      };
+      equal(webmanifest.name, "Ribo");
+      equal(webmanifest.short_name, "Ribo");
+
+      const liveManifest = JSON.parse(await responseText(await http(origin + "/manifest.json"), 200, "manifest.json")) as {
+        set: { plugins: { name: string }[] };
+        assets?: unknown[];
+      };
+      equal(liveManifest.set.plugins.length, 41, `Expected 41 plugins in /manifest.json, got ${liveManifest.set.plugins.length}`);
+      ok(!liveManifest.set.plugins.some(p => p.name.toLowerCase().includes("radius")), "Radius plugin leaked into /manifest.json");
+      const assetText = JSON.stringify(liveManifest.assets ?? []);
+      ok(!/radius\.[0-9a-f]+\.js/i.test(assetText), "radius.*.js asset leaked into /manifest.json");
+
+      const bodyText = await view.evaluate<string>("document.body?.innerText ?? ''");
+      ok(!bodyText.includes("Pi Roam"), `Home body leaked Pi Roam: ${bodyText.slice(0, 600)}`);
+      ok(!bodyText.includes("Sign in with Radius"), `Home body leaked Sign in with Radius: ${bodyText.slice(0, 600)}`);
+
+      const heroInfo = await view.evaluate<{ label: string | null; hasGraphic: boolean; w: number; h: number }>(`(() => {
+        const hero = document.querySelector("[data-home-hero]");
+        const heading = hero?.querySelector("h1");
+        const graphic = hero?.querySelector("svg, canvas");
+        const rect = graphic?.getBoundingClientRect();
+        return {
+          label: heading?.getAttribute("aria-label") ?? null,
+          hasGraphic: !!graphic,
+          w: rect?.width ?? 0,
+          h: rect?.height ?? 0,
+        };
+      })()`);
+      equal(heroInfo.label, "Ribo", `Expected Ribo hero heading, got ${JSON.stringify(heroInfo)}`);
+      ok(heroInfo.hasGraphic && heroInfo.w > 0 && heroInfo.h > 0, `Hero/Mitosis lockup did not render cleanly: ${JSON.stringify(heroInfo)}`);
+
+      const consoleErrs = view.events.slice(fromEvents).flatMap(event => {
+        if (event.method !== "Console.messageAdded") return [];
+        const message = event.params?.message;
+        return message?.level === "error" && message.source !== "network" ? [String(message.text ?? "")] : [];
+      });
+      deepStrictEqual(consoleErrs, [], "Browser console errors on Ribo Home hero");
+    });
+
+    await scenario("Wave 3 pi.secrets vault, pi.public-address.address, and guest invite HTTP redemption", async () => {
+      const fromEvents = view.events.length;
+      const chord = await ownerPeer();
+
+      const recHold = await chord.hold(secretsRecovery);
+      try {
+        const recoveryKey = await chord.callSlot<string>(recHold, 0, "pi.secrets.recovery.recoveryKey", {});
+        ok(typeof recoveryKey === "string" && recoveryKey.length >= 16, `Unexpected recovery key: ${JSON.stringify(recoveryKey)}`);
+      } finally {
+        chord.release(recHold);
+      }
+
+      const vaultHold = await chord.hold(secretsVaultSettings);
+      try {
+        const putRes = await chord.callSlot<{ stored: boolean }>(vaultHold, 0, "vault-settings put", {
+          action: { kind: "put", thing: "w3-e2e-secret", token: "api_key", value: "w3-secret-payload-99" },
+        });
+        deepStrictEqual(putRes, { stored: true });
+        const revRes = await chord.callSlot<{ value: string }>(vaultHold, 0, "vault-settings reveal", {
+          action: { kind: "reveal", thing: "w3-e2e-secret", token: "api_key" },
+        });
+        deepStrictEqual(revRes, { value: "w3-secret-payload-99" });
+        const invRes = await chord.callSlot<string>(vaultHold, 1, "vault-settings inventory", {});
+        ok(invRes.includes("w3-e2e-secret"), `Vault inventory missing w3-e2e-secret: ${invRes}`);
+        const delRes = await chord.callSlot<{ deleted: boolean }>(vaultHold, 0, "vault-settings delete", {
+          action: { kind: "delete", thing: "w3-e2e-secret", token: "api_key" },
+        });
+        deepStrictEqual(delRes, { deleted: true });
+      } finally {
+        chord.release(vaultHold);
+      }
+
+      const paHold = await chord.hold(publicAddress, { workspace: "home", thing: "pi.public-address.address" });
+      try {
+        const added = await chord.callSlot<string[]>(paHold, 0, "public-address add", { add: ["ribo-e2e.example.com"] });
+        ok(added.includes("ribo-e2e.example.com"), `Expected added host, got ${JSON.stringify(added)}`);
+      } finally {
+        chord.release(paHold);
+      }
+      const paCheck = await chord.hold(publicAddress, { workspace: "home", thing: "pi.public-address.address" });
+      try {
+        ok((paCheck.members.get(1) as string[]).includes("ribo-e2e.example.com"), "public-address host did not persist");
+        const cleared = await chord.callSlot<string[]>(paCheck, 0, "public-address remove", { remove: ["ribo-e2e.example.com"] });
+        deepStrictEqual(cleared, []);
+      } finally {
+        chord.release(paCheck);
+      }
+
+      const home = await chord.hold(workspace, { workspace: "home" });
+      let inviteUrl = "";
+      try {
+        const created = await chord.callSlot<{ invite: string; url: string }>(home, 1, "workspace createInvite", {
+          role: "member", uses: 1, expires: 604800000, note: "Wave 3 E2E guest invite",
+        });
+        ok(created.invite && created.url, `Invalid createInvite result: ${JSON.stringify(created)}`);
+        inviteUrl = created.url;
+      } finally {
+        chord.release(home);
+      }
+      const hashAt = inviteUrl.indexOf("#");
+      ok(hashAt > 0, `Invite URL missing fragment token: ${inviteUrl}`);
+      const inviteToken = inviteUrl.slice(hashAt + 1);
+
+      const inviteHtml = await responseText(await http(`${origin}/_pi-roam/invite/${inviteToken}`), 200, "GET /_pi-roam/invite/<token>");
+      ok(inviteHtml.includes("Ribo"), "Invite HTML missing Ribo branding");
+      ok(!inviteHtml.includes("Pi Roam"), "Invite HTML leaked Pi Roam branding");
+
+      const redeemGuest = () => http(`${origin}/_pi-roam/invite/`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Origin: origin },
+        body: JSON.stringify({ token: inviteToken, name: "Wave3 Guest" }),
+      });
+      const redeemed = JSON.parse(await responseText(await redeemGuest(), 200, "POST /_pi-roam/invite/ guest redeem")) as {
+        token: string; open: string;
+      };
+      ok(typeof redeemed.token === "string" && redeemed.token.length > 0, "Guest redeem missing token");
+      ok(redeemed.open.startsWith("/w/"), `Guest redeem open path unexpected: ${redeemed.open}`);
+
+      const guestWho = JSON.parse(await responseText(
+        await http(`${origin}/_pi-roam/signed-in`, { headers: { Authorization: `Bearer ${redeemed.token}` } }),
+        200,
+        "guest signed-in check",
+      )) as { person: string };
+      ok(guestWho.person && guestWho.person !== "owner", `Expected distinct guest person, got ${JSON.stringify(guestWho)}`);
+
+      const replayText = await responseText(await redeemGuest(), 403, "POST /_pi-roam/invite/ replay rejected");
+      ok(replayText.includes("refused"), `Expected refused payload on replay, got ${replayText}`);
+
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("Wave 3 pi.ssh.* contracts and pi.environments.machines include local and SSH host", async () => {
+      const fromEvents = view.events.length;
+      const sshDir = join(env.HOME!, ".ssh");
+      mkdirSync(sshDir, { recursive: true });
+      writeFileSync(join(sshDir, "config"), "Host wave3-e2e-alias\n  HostName 10.0.0.42\nHost *\n  User ignored\n");
+
+      const chord = await ownerPeer();
+      const cfgHold = await chord.hold(sshConfigHosts);
+      try {
+        const hosts = await chord.callSlot<{ alias: string }[]>(cfgHold, 0, "pi.ssh.config-hosts.list", {});
+        ok(hosts.some(h => h.alias === "wave3-e2e-alias"), `Missing wave3-e2e-alias in SSH config hosts: ${JSON.stringify(hosts)}`);
+      } finally {
+        chord.release(cfgHold);
+      }
+
+      const home = await chord.hold(workspace, { workspace: "home" });
+      let sshId = "";
+      try {
+        const created = await chord.call<{ thing: string }>(home, 1, "make SSH host", {
+          kind: "pi.ssh.host",
+          name: "Wave3 SSH Box",
+          input: { address: { host: "127.0.0.1", port: 1, user: "dev" }, hostKeys: [], signIn: { kind: "system" } },
+        });
+        sshId = created.thing;
+        ok(sshId.length > 0, "Expected created SSH host thing id");
+      } finally {
+        chord.release(home);
+      }
+
+      const hostHold = await chord.hold(sshHost, { workspace: "home", thing: sshId });
+      let hostState = "";
+      try {
+        hostState = JSON.stringify([...hostHold.members.values()]);
+      } finally {
+        chord.release(hostHold);
+      }
+
+      const tgtHold = await chord.hold(sshTargets, { workspace: "home", machine: sshId });
+      try {
+        const target = await chord.callSlot<{ host: string; port: number; user?: string; signIn: string }>(
+          tgtHold, 0, "pi.ssh.targets.target", { machine: sshId });
+        deepStrictEqual(target, { host: "127.0.0.1", port: 1, user: "dev", signIn: "system" });
+      } finally {
+        chord.release(tgtHold);
+      }
+
+      const machHold = await chord.hold(environmentsMachines, { workspace: "home" });
+      try {
+        const machJson = JSON.stringify([...machHold.members.values()]);
+        ok(machJson.includes('"local"'), `pi.environments.machines missing local: ${machJson}`);
+        ok(machJson.includes(sshId) && machJson.includes("Wave3 SSH Box"),
+          `pi.environments.machines missing SSH host ${sshId}: ${machJson}`);
+      } finally {
+        chord.release(machHold);
+      }
+
+      ok(hostState.includes("127.0.0.1") && hostState.includes("Wave3 SSH Box"),
+        `Unexpected pi.ssh.host state (expected name "Wave3 SSH Box"): ${hostState}`);
+
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("Wave 3 pi.agent-to-agent, pi.model-tools, pi.docs Wire v6 and agent toolset discovery", async () => {
+      const session = await responsesSession("Roam Wave3 toolsets");
+      const fromEvents = view.events.length;
+      const fromResponses = services.responses.length;
+      const chord = await ownerPeer();
+
+      const a2aHold = await chord.hold(a2aMessages, { workspace: "home", thing: "pi.agent-to-agent.messages" });
+      try {
+        const listed = await chord.callSlot<{ sessions: unknown[] }>(
+          a2aHold, 1, "pi.agent-to-agent.messages.list", { fromSession: session });
+        ok(Array.isArray(listed.sessions), `Expected sessions array from A2A list, got ${JSON.stringify(listed)}`);
+      } finally {
+        chord.release(a2aHold);
+      }
+
+      const inboxHold = await chord.hold(a2aInbox, { session });
+      try {
+        await chord.callSlot(inboxHold, 0, "pi.agent-to-agent.inbox.set", { inbox: "replies" });
+      } finally {
+        chord.release(inboxHold);
+      }
+
+      const mtHold = await chord.hold(modelTools, { workspace: "home", thing: "pi.model-tools.tools" });
+      try {
+        equal(mtHold.members.get(1), "Model tools");
+      } finally {
+        chord.release(mtHold);
+      }
+
+      const dtHold = await chord.hold(docsTools, { workspace: "home", thing: "pi.docs.tools" });
+      try {
+        equal(dtHold.members.get(1), "Documentation tools");
+      } finally {
+        chord.release(dtHold);
+      }
+
+      await typeAndSend("Wave 3 toolset discovery check");
+      const req = await waitFor("POST /v1/responses for Wave 3 toolsets", () => services.responses[fromResponses]);
+      const toolNames = (req.tools ?? []).map(t => t.name);
+      for (const expectedTool of [
+        "pi__docs__tools__list",
+        "pi__docs__tools__read",
+        "pi__model_tools__tools__models",
+        "pi__model_tools__tools__classify",
+        "pi__model_tools__tools__generate_images",
+        "pi__agent_to_agent__messages__send",
+        "pi__agent_to_agent__messages__answer",
+        "pi__agent_to_agent__messages__stop",
+        "pi__agent_to_agent__messages__list",
+      ]) {
+        ok(toolNames.includes(expectedTool), `Missing Wave 3 tool ${expectedTool}; tools=${JSON.stringify(toolNames)}`);
+      }
+      await visibleText(view, transcript, services.responsesAnswer);
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("Wave 3 workspace attention badges and SQLite FTS5 pi.search.sessions", async () => {
+      const fromEvents = view.events.length;
+      const needle = "MARROW_FTS5_UNIQUE_NEEDLE_7788";
+      const chord = await ownerPeer();
+      const home = await chord.hold(workspace, { workspace: "home" });
+      let projId = "";
+      try {
+        const proj = await chord.call<{ workspace: string }>(home, 2, "spawn attention project", {
+          kind: "pi.coding.project", name: "Wave3 Attn Project", input: { folder: env.HOME },
+        });
+        projId = proj.workspace;
+        ok(projId, "Expected Wave3 attention project id");
+      } finally {
+        chord.release(home);
+      }
+
+      const searchSession = await makeSession("Wave3 Search Attention",
+        { provider: await responsesProvider(), model: "gpt-4.1", thinking: "off" }, projId);
+      const fromSearchResp = services.responses.length;
+
+      const readAttention = async (wsId: string) => {
+        const wsHold = await chord.hold(workspace, { workspace: wsId });
+        try {
+          const activity = wsHold.members.get(0) as { attention?: string } | undefined;
+          ok(activity && typeof activity.attention === "string", `Missing activity.attention for ${wsId}: ${JSON.stringify(activity)}`);
+          return activity.attention;
+        } finally {
+          chord.release(wsHold);
+        }
+      };
+
+      equal(await readAttention(projId), "none");
+      equal(await readAttention(searchSession), "none");
+
+      await inspectConversation(searchSession, async (c, hold) => {
+        await c.call(hold, 2, "submit FTS5 search turn", {
+          parts: [`Index this token please: ${needle}`],
+          whenBusy: "steer",
+          to: "agent",
+          requestId: randomUUID(),
+        });
+      });
+      await waitFor("POST /v1/responses for FTS5 needle turn", () => services.responses[fromSearchResp]);
+      const waitingAttn = await waitFor("session attention becomes waiting on unread reply", async () => {
+        const a = await readAttention(searchSession);
+        return a === "waiting" ? a : undefined;
+      });
+      equal(waitingAttn, "waiting");
+      equal(await readAttention(projId), "waiting");
+
+      const searchHold = await chord.hold(searchSessions);
+      try {
+        const hits = await chord.callSlot<{ session: string; snippet: string; place?: { title?: string } }[]>(
+          searchHold, 0, "pi.search.sessions.search", { query: needle, limit: 10 });
+        ok(Array.isArray(hits) && hits.length > 0, `Expected FTS5 hits for ${needle}, got ${JSON.stringify(hits)}`);
+        ok(hits.some(h => h.session === searchSession && h.place?.title === "Wave3 Search Attention"),
+          `FTS5 hits missing session ${searchSession}: ${JSON.stringify(hits)}`);
+      } finally {
+        chord.release(searchHold);
+      }
+
+      await inspectConversation(searchSession, async (c, hold) => {
+        await c.call(hold, 1, "mark unread turn seen via entries", { limit: 10 });
+      });
+      equal(await readAttention(searchSession), "none");
+      equal(await readAttention(projId), "none");
+
+      const errSession = await makeSession("Wave3 Error Attention",
+        { provider: await responsesProvider(), model: "gpt-4.1", thinking: "off" }, projId);
+      const fromErr = services.responses.length;
+      await inspectConversation(errSession, async (c, hold) => {
+        await c.call(hold, 2, "submit failing turn for error attention", {
+          parts: ["Roam exercise HTTP 500"],
+          whenBusy: "steer",
+          to: "agent",
+          requestId: randomUUID(),
+        });
+      });
+      await waitFor("POST /v1/responses for error attention turn", () => services.responses[fromErr]);
+      const errAttn = await waitFor("workspace attention becomes error", async () => {
+        const a = await readAttention(errSession);
+        return a === "error" ? a : undefined;
+      });
+      equal(errAttn, "error");
+      equal(await readAttention(projId), "error");
+      equal(await readAttention("home"), "error");
+
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
     await scenario("Native Pi switcher Stop shows Start and reconnects to the shipping bundle", async () => {
       await go("/w/home" + coding);
       await shown("[data-coding-app]");
@@ -2996,7 +3368,7 @@ async function main() {
       const restartedPage = new WebView(inspectorPort, restarted.origin);
       page = restartedPage;
       await visibleText(restartedPage, "[data-account]", account);
-      equal(await restartedPage.evaluate("document.title"), "Pi Roam");
+      equal(await restartedPage.evaluate("document.title"), "Ribo");
       ok(await restartedPage.evaluate<boolean>(`[...document.scripts].some(script =>
           new URL(script.src, location.href).pathname === ${JSON.stringify(manifest.set.combined)})`),
         "Restarted Pi did not reconnect to the shipping facets");
